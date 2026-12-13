@@ -118,6 +118,7 @@ static uint8_t ml_tab[ML_TAB_MAX + 1];
 static int code_tabs_ready = 0;
 
 static void code_tabs_init(void);
+static void rc_price_init(void);
 static void elog2_init(void);
 void LZ6_seq_init(void) { if (!code_tabs_ready) code_tabs_init(); }
 
@@ -151,6 +152,7 @@ static void code_tabs_init(void) {
     for (int c = 0; c < OF_CODES; c++) ok &= code_range_ok(OF_base[c], OF_extra[c], OF_LOW, 25);
     if (!ok) { fprintf(stderr, "lz6seq: code table bounds violated\n"); abort(); }
     elog2_init();
+    rc_price_init();
     code_tabs_ready = 1;
 }
 
@@ -454,9 +456,9 @@ static void seq_stats(const seq_collector_t* sc, const uint8_t* src, seq_stats_t
         for (size_t k = 0; k < ll; k++) lh[src[abs + k]]++;
         nlit += ll;
         abs += ll + ml;
-        llc[ll_to_code((int)ll)]++;
+        llc[ll_code((int)ll)]++;
         if (ml == 0) { mlc[0]++; ofc[0]++; continue; }
-        mlc[ml_to_code((int)ml) + 1]++;
+        mlc[ml_code((int)ml) + 1]++;
         const int of = sc->offsets[i];
         int ri = -1;
         if (of == rp[0]) ri = 0; else if (of == rp[1]) ri = 1; else if (of == rp[2]) ri = 2;
@@ -493,21 +495,36 @@ static double seq_ideal_bits(const seq_collector_t* sc, const uint8_t* src)
     return bits;
 }
 
-static void build_seq_price(const seq_collector_t* sc, const uint8_t* src, LZ6HC_seqPrice* sp)
+typedef int64_t ebits_t;
+#define EB(b) ((ebits_t)(b) * 65536)
+static uint16_t elog2_frac[4096];
+static void elog2_init(void)
 {
-    seq_stats_t st;
-    seq_stats(sc, src, &st);
-    const unsigned* const llc = st.llc; const unsigned* const mlc = st.mlc; const unsigned* const ofc = st.ofc;
-    const size_t* const lh = st.lh;
-    const size_t nlit = st.nlit, nseq = st.nseq;
+    for (unsigned i = 0; i < 4096; i++) {
+        uint64_t y = (uint64_t)(4096 + i) << 18;   /* 1 + i/4096 in 2^30 fixed point */
+        unsigned frac = 0;
+        for (int b = 15; b >= 0; b--) {
+            y = (y * y) >> 30;
+            if (y >= ((uint64_t)2 << 30)) { y >>= 1; frac |= 1u << b; }
+        }
+        elog2_frac[i] = (uint16_t)frac;
+    }
+}
+/* log2(x) in 1/65536, x >= 1 (exact for x < 8192) */
+static inline ebits_t elog2(uint64_t x)
+{
+    const unsigned e = 63u - (unsigned)__builtin_clzll(x);
+    const unsigned i = (unsigned)(e >= 12 ? x >> (e - 12) : x << (12 - e)) & 4095u;
+    return (ebits_t)e * 65536 + elog2_frac[i];
+}
+
+/* prices from symbol counts (doubles: a window's counts may be blended with the block's) */
+static void seq_price_from(const double* llc, const double* mlc, const double* ofc, double nseq, unsigned lit, LZ6HC_seqPrice* sp)
+{
 #define SP_COST(cnt, tot, alpha) \
     ((unsigned)(16.0 * log2(((double)(tot) + 0.5 * (alpha)) / ((double)(cnt) + 0.5)) + 0.5))
-    double h0 = 0;
-    for (int c = 0; c < 256; c++)
-        if (lh[c]) h0 -= (double)lh[c] * log2((double)lh[c] / (double)nlit);
-    sp->lit = nlit ? (unsigned)(16.0 * h0 / (double)nlit + 0.5) : 128;
-    if (sp->lit < 8) sp->lit = 8;
-    size_t nof = 0;
+    sp->lit = lit;
+    double nof = 0;
     for (int c = 0; c < OF_CODES + 3; c++) nof += ofc[c];
     /* the parser prices a new offset by (bucket, low 3 bits): the
      * frequency-weighted cost of the codes in that cell plus raw bits */
@@ -524,6 +541,8 @@ static void build_seq_price(const seq_collector_t* sc, const uint8_t* src, LZ6HC
             sp->of[b * 8 + l] = w > 0 ? (unsigned)(sum / w + 0.5) : 16u * (unsigned)(b + 4);
         }
     sp->rep0 = SP_COST(ofc[OF_CODES], nof, OF_CODES + 3);
+    sp->rep1 = SP_COST(ofc[OF_CODES + 1], nof, OF_CODES + 3);
+    sp->rep2 = SP_COST(ofc[OF_CODES + 2], nof, OF_CODES + 3);
     for (int n = 0; n <= LZ6HC_SP_LEN; n++) {
         const int c = ll_to_code(n);
         sp->ll[n] = SP_COST(llc[c], nseq, LL_CODES) + 16u * (unsigned)LL_extra[c];
@@ -534,6 +553,1065 @@ static void build_seq_price(const seq_collector_t* sc, const uint8_t* src, LZ6HC
         sp->ml[n] = SP_COST(mlc[c + 1], nseq, ML_CODES + 1) + 16u * (unsigned)ML_extra[c];
     }
 #undef SP_COST
+}
+
+static void build_seq_price(const seq_collector_t* sc, const uint8_t* src, LZ6HC_seqPrice* sp, seq_stats_t* stout)
+{
+    seq_stats_t st;
+    seq_stats(sc, src, &st);
+    if (stout) *stout = st;
+    double h0 = 0;
+    for (int c = 0; c < 256; c++)
+        if (st.lh[c]) h0 -= (double)st.lh[c] * log2((double)st.lh[c] / (double)st.nlit);
+    unsigned lit = st.nlit ? (unsigned)(16.0 * h0 / (double)st.nlit + 0.5) : 128;
+    if (lit < 8) lit = 8;
+    double llc[LL_CODES], mlc[ML_CODES + 1], ofc[OF_CODES + 3];
+    for (int c = 0; c < LL_CODES; c++) llc[c] = st.llc[c];
+    for (int c = 0; c < ML_CODES + 1; c++) mlc[c] = st.mlc[c];
+    for (int c = 0; c < OF_CODES + 3; c++) ofc[c] = st.ofc[c];
+    seq_price_from(llc, mlc, ofc, (double)st.nseq, lit, sp);
+}
+
+
+/* the ideal size of a parse from its statistics (order-0 literals, ll / ml / offset symbols and their extra bits), in
+ * 1/65536 bit: integers, so two parses compare the same way on every floating point unit */
+static ebits_t seq_ideal_ebits(const seq_stats_t* st)
+{
+    ebits_t b = 0;
+    if (st->nlit) { const ebits_t ln = elog2(st->nlit); for (int c = 0; c < 256; c++) if (st->lh[c]) b += (ebits_t)st->lh[c] * (ln - elog2(st->lh[c])); }
+    if (!st->nseq) return b;
+    const ebits_t ls = elog2(st->nseq);
+    uint64_t nof = 0;
+    for (int c = 0; c < OF_CODES + 3; c++) nof += st->ofc[c];
+    for (int c = 0; c < LL_CODES; c++) if (st->llc[c]) b += (ebits_t)st->llc[c] * (ls - elog2(st->llc[c]) + EB(LL_extra[c]));
+    for (int c = 0; c <= ML_CODES; c++) if (st->mlc[c]) b += (ebits_t)st->mlc[c] * (ls - elog2(st->mlc[c]) + (c ? EB(ML_extra[c - 1]) : 0));
+    if (nof) { const ebits_t lo = elog2(nof); for (int c = 0; c < OF_CODES + 3; c++) if (st->ofc[c]) b += (ebits_t)st->ofc[c] * (lo - elog2(st->ofc[c]) + (c < OF_CODES ? EB(OF_extra[c]) : 0)); }
+    return b;
+}
+
+/* the keep-best comparison of the refinement passes (levels 12-13): seq_ideal_ebits with the literals at the smaller of
+ * order 0 over the whole block and order 0 per window of 2^KEEP_LWIN input bytes plus ~3 bits of table per present symbol
+ * (what the literal epochs reach). With the first alone a parse with more literals looked larger when its literals code
+ * smaller: rnd12_nib4 (12 MB of noise, then 4 MB of nibbles) at level 12 kept a re-parse 0.9% larger than the parse it
+ * was priced from (+0.11% against v2.1.0). One walk over the literals. Integers only. */
+#define KEEP_LWIN 19
+static ebits_t keep_ebits(const seq_stats_t* st, const seq_collector_t* sc, const uint8_t* src, size_t n)
+{
+    const ebits_t b = seq_ideal_ebits(st);
+    if (st->nlit < 2) return b;
+    const size_t nw = (n >> KEEP_LWIN) + 1;
+    uint32_t* const wh = (uint32_t*)calloc(nw * 256, sizeof(uint32_t));
+    if (!wh) return b;
+    size_t abs = 0;
+    for (size_t i = 0; i < sc->n && abs < n; i++) {
+        const size_t ll = (size_t)sc->lit_lens[i];
+        const size_t e = abs + ll < n ? abs + ll : n;
+        for (size_t p = abs; p < e; p++) wh[(p >> KEEP_LWIN) * 256 + src[p]]++;
+        abs += ll + (size_t)sc->match_lens[i];
+    }
+    ebits_t o0 = 0, ow = 0;
+    const ebits_t ln = elog2(st->nlit);
+    for (int c = 0; c < 256; c++) if (st->lh[c]) o0 += (ebits_t)st->lh[c] * (ln - elog2(st->lh[c]));
+    for (size_t w = 0; w < nw; w++) {
+        const uint32_t* const h = wh + w * 256;
+        uint64_t t = 0;
+        ebits_t sh = 0;
+        for (int c = 0; c < 256; c++) if (h[c]) { t += h[c]; sh += (ebits_t)h[c] * elog2(h[c]) - EB(3); }
+        if (t) ow += (ebits_t)t * elog2(t) - sh;
+    }
+    free(wh);
+    return ow < o0 ? b - o0 + ow : b;
+}
+
+/* ---- adaptive parser prices (levels 7-13: the optimal parsers) ----
+ * The prices come from another parse (the pre-parse, or the previous pass), whose ll / ml / offset statistics differ
+ * from the parse being made (the optimal parse has other lengths). The collector counts the symbols of the parse as
+ * it is emitted and, every 2^step bytes, rebuilds the ll / ml / offset prices from those counts (halved past `half`
+ * sequences, so they follow the block) blended with the source parse's (weight `pw` sequences). Integers only. */
+typedef struct {
+    seq_collector_t* sc;
+    LZ6HC_seqPrice* sp;
+    uint32_t pc[LL_CODES + ML_CODES + 1 + OF_CODES + 3];   /* prior counts: ll, ml, of */
+    uint64_t pn;
+    uint32_t cc[LL_CODES + ML_CODES + 1 + OF_CODES + 3];   /* counts of this parse */
+    uint64_t cn;
+    int rp[3];
+    size_t pos, next;
+    unsigned step, pw, half;
+    unsigned dmax;                 /* a symbol's price stays within dmax (1/16 bit) of its price in the source parse */
+    unsigned pcst[LL_CODES + ML_CODES + 1 + OF_CODES + 3];
+} seq_adapt_t;
+#define AD_LL 0
+#define AD_ML LL_CODES
+#define AD_OF (LL_CODES + ML_CODES + 1)
+#define AD_N (LL_CODES + ML_CODES + 1 + OF_CODES + 3)
+
+static void adapt_count(uint32_t* c, const seq_collector_t* sc, size_t i0, size_t i1, int* rp)
+{
+    for (size_t i = i0; i < i1; i++) {
+        const int ll = sc->lit_lens[i], ml = sc->match_lens[i];
+        c[AD_LL + ll_code(ll)]++;
+        if (ml == 0) { c[AD_ML]++; c[AD_OF]++; continue; }
+        c[AD_ML + ml_code(ml) + 1]++;
+        const int of = sc->offsets[i];
+        int ri = -1;
+        if (of == rp[0]) ri = 0; else if (of == rp[1]) ri = 1; else if (of == rp[2]) ri = 2;
+        if (ri < 0) { c[AD_OF + of_code(of)]++; rp[2] = rp[1]; rp[1] = rp[0]; rp[0] = of; }
+        else { c[AD_OF + OF_CODES + ri]++; if (ri > 0) { int t = rp[ri]; for (int k = ri; k > 0; k--) rp[k] = rp[k-1]; rp[0] = t; } }
+    }
+}
+
+/* -log2((f + 1/2) / (t + alpha/2)) in 1/16 bit, f and t in 1/256 counts */
+static inline unsigned ad_cost(uint64_t f, uint64_t t, unsigned alpha)
+{
+    const ebits_t d = elog2(t + 128 * (uint64_t)alpha) - elog2(f + 128);
+    return d > 0 ? (unsigned)((d * 16 + 32768) >> 16) : 0u;
+}
+
+/* the ll / ml / offset prices from blended counts */
+static void adapt_rebuild(seq_adapt_t* a)
+{
+    LZ6HC_seqPrice* const sp = a->sp;
+    uint64_t f[AD_N];
+    const uint64_t pw = a->pn ? a->pw : 0;
+    for (int k = 0; k < AD_N; k++) f[k] = (pw ? (uint64_t)a->pc[k] * pw * 256 / a->pn : 0) + (uint64_t)a->cc[k] * 256;
+    uint64_t tseq = 0, tof = 0;
+    for (int k = 0; k < LL_CODES; k++) tseq += f[AD_LL + k];
+    for (int k = 0; k < OF_CODES + 3; k++) tof += f[AD_OF + k];
+    if (!tseq) return;
+    unsigned cst[AD_N];
+    for (int k = 0; k < LL_CODES; k++) cst[AD_LL + k] = ad_cost(f[AD_LL + k], tseq, LL_CODES);
+    cst[AD_ML] = 0; /* slot 0 is unused, but the clamp below reads it */
+    for (int k = 1; k <= ML_CODES; k++) cst[AD_ML + k] = ad_cost(f[AD_ML + k], tseq, ML_CODES + 1);
+    for (int k = 0; k < OF_CODES + 3; k++) cst[AD_OF + k] = ad_cost(f[AD_OF + k], tof, OF_CODES + 3);
+    for (int k = 0; k < AD_N; k++) {
+        const unsigned lo = a->pcst[k] > a->dmax ? a->pcst[k] - a->dmax : 0, hi = a->pcst[k] + a->dmax;
+        cst[k] = cst[k] < lo ? lo : cst[k] > hi ? hi : cst[k];
+    }
+    for (int k = 0; k < LL_CODES; k++) cst[AD_LL + k] += 16u * (unsigned)LL_extra[k];
+    for (int k = 1; k <= ML_CODES; k++) cst[AD_ML + k] += 16u * (unsigned)ML_extra[k - 1];
+    for (int k = 0; k < OF_CODES; k++) cst[AD_OF + k] += 16u * OF_extra[k];
+    for (int c = 0; c < LL_CODES; c++) {
+        const int e = c + 1 < LL_CODES ? LL_base[c + 1] : LZ6HC_SP_LEN + 1;
+        for (int n = LL_base[c]; n < e && n <= LZ6HC_SP_LEN; n++) sp->ll[n] = cst[AD_LL + c];
+    }
+    for (int c = 0; c < ML_CODES; c++) {
+        const int e = c + 1 < ML_CODES ? ML_base[c + 1] : LZ6HC_SP_LEN + 1;
+        for (int n = ML_base[c]; n < e && n <= LZ6HC_SP_LEN; n++) sp->ml[n] = cst[AD_ML + c + 1];
+    }
+    for (int b = 0; b < OF_BUCKETS; b++)
+        for (int l = 0; l < 8; l++) {
+            uint64_t w = 0, sum = 0;
+            for (int v = 0; v < (1 << (b < OF_DIRECT ? b : OF_LOW)); v++) {
+                const int c = OF_first[b] + v;
+                if ((OF_base[c] & 7) != l) continue;
+                const uint64_t fw = f[AD_OF + c] + 3;
+                w += fw; sum += fw * cst[AD_OF + c];
+            }
+            sp->of[b * 8 + l] = w ? (unsigned)((sum + w / 2) / w) : 16u * (unsigned)(b + 4);
+        }
+    sp->rep0 = cst[AD_OF + OF_CODES]; sp->rep1 = cst[AD_OF + OF_CODES + 1]; sp->rep2 = cst[AD_OF + OF_CODES + 2];
+}
+
+static int collect_seq_adapt(void* opaque, size_t lit_len, size_t match_len, size_t offset)
+{
+    seq_adapt_t* const a = (seq_adapt_t*)opaque;
+    seq_collector_t* const sc = a->sc;
+    if (collect_seq(sc, lit_len, match_len, offset)) return 1;
+    adapt_count(a->cc, sc, sc->n - 1, sc->n, a->rp);
+    a->cn++;
+    a->pos += lit_len + match_len;
+    if (a->pos >= a->next) {
+        if (a->cn > a->half) {
+            a->cn = 0;
+            for (int k = 0; k < AD_N; k++) a->cc[k] >>= 1;
+            for (int k = 0; k < LL_CODES; k++) a->cn += a->cc[k];
+        }
+        adapt_rebuild(a);
+        a->next = a->pos + ((size_t)1 << a->step);
+    }
+    return 0;
+}
+
+/* prior from the parse in sc (call before it is cleared) */
+static void adapt_init(seq_adapt_t* a, seq_collector_t* sc, const seq_stats_t* st, LZ6HC_seqPrice* sp)
+{
+    memset(a, 0, sizeof(*a));
+    a->sc = sc; a->sp = sp;
+    for (int k = 0; k < LL_CODES; k++) a->pc[AD_LL + k] = st->llc[k];
+    for (int k = 0; k <= ML_CODES; k++) a->pc[AD_ML + k] = st->mlc[k];
+    for (int k = 0; k < OF_CODES + 3; k++) a->pc[AD_OF + k] = st->ofc[k];
+    a->pn = st->nseq;
+    a->step = 14; a->pw = 1024; a->half = 8192;
+#ifdef LZ6_SEQ_TUNING
+    if (getenv("LZ6_AD_STEP")) a->step = (unsigned)atoi(getenv("LZ6_AD_STEP"));
+    if (getenv("LZ6_AD_PW")) a->pw = (unsigned)atoi(getenv("LZ6_AD_PW"));
+    if (getenv("LZ6_AD_HALF")) a->half = (unsigned)atoi(getenv("LZ6_AD_HALF"));
+#endif
+    a->dmax = 48;   /* 3 bits: without a bound, data such as random nibbles ran away to a parse of many short matches (+3%) */
+#ifdef LZ6_SEQ_TUNING
+    if (getenv("LZ6_AD_DMAX")) a->dmax = (unsigned)atoi(getenv("LZ6_AD_DMAX"));
+#endif
+    {   /* the source parse's own symbol prices */
+        uint64_t tseq = 0, tof = 0;
+        for (int k = 0; k < LL_CODES; k++) tseq += (uint64_t)a->pc[AD_LL + k] * 256;
+        for (int k = 0; k < OF_CODES + 3; k++) tof += (uint64_t)a->pc[AD_OF + k] * 256;
+        for (int k = 0; k < LL_CODES; k++) a->pcst[AD_LL + k] = ad_cost((uint64_t)a->pc[AD_LL + k] * 256, tseq, LL_CODES);
+        for (int k = 0; k <= ML_CODES; k++) a->pcst[AD_ML + k] = ad_cost((uint64_t)a->pc[AD_ML + k] * 256, tseq, ML_CODES + 1);
+        for (int k = 0; k < OF_CODES + 3; k++) a->pcst[AD_OF + k] = ad_cost((uint64_t)a->pc[AD_OF + k] * 256, tof, OF_CODES + 3);
+    }
+    a->next = (size_t)1 << a->step;
+}
+
+#ifdef LZ6_SEQ_TUNING
+/* diagnostics (LZ6_PRICE_DIAG): a parse priced by sp, per class */
+static void price_diag(const char* tag, const seq_collector_t* sc, const LZ6HC_seqPrice* sp)
+{
+    uint64_t pl = 0, pll = 0, pml = 0, pof = 0, pr[3] = {0,0,0}; size_t pos = 0; int rp3[3] = {0,0,0}; size_t nr[3] = {0,0,0};
+    for (size_t i = 0; i < sc->n; i++) {
+        const size_t ll = (size_t)sc->lit_lens[i], ml = (size_t)sc->match_lens[i];
+        pl += sp->litpre ? (unsigned)(sp->litpre[pos + ll] - sp->litpre[pos]) : (uint64_t)sp->lit * ll;
+        pll += sp->ll[ll < LZ6HC_SP_LEN ? ll : LZ6HC_SP_LEN];
+        if (ml) {
+            pml += sp->ml[ml < LZ6HC_SP_LEN ? ml : LZ6HC_SP_LEN];
+            const int of = sc->offsets[i];
+            if (of == rp3[0]) { pr[0] += sp->rep0; nr[0]++; }
+            else if (of == rp3[1]) { pr[1] += sp->rep1; nr[1]++; rp3[1] = rp3[0]; rp3[0] = of; }
+            else if (of == rp3[2]) { pr[2] += sp->rep2; nr[2]++; rp3[2] = rp3[1]; rp3[1] = rp3[0]; rp3[0] = of; }
+            else { unsigned b = 31u - (unsigned)__builtin_clz((unsigned)of); pof += sp->of[(b < 25 ? b : 24) * 8 + (of & 7)]; rp3[2] = rp3[1]; rp3[1] = rp3[0]; rp3[0] = of; }
+        }
+        pos += ll + ml;
+    }
+    fprintf(stderr, "%s lit=%.0f ll=%.0f ml=%.0f of=%.0f rep=%.0f/%.0f/%.0f seqtot=%.0f (bytes) nrep=%zu/%zu/%zu n=%zu\n", tag, pl / 128.0, pll / 128.0, pml / 128.0, pof / 128.0,
+            pr[0] / 128.0, pr[1] / 128.0, pr[2] / 128.0, (pll + pml + pof + pr[0] + pr[1] + pr[2]) / 128.0, nr[0], nr[1], nr[2], sc->n);
+}
+#endif
+
+/* Per-position literal prices for the optimal parser of levels 14-15: each window of 2^LIT_WIN bytes prices a byte
+ * by the frequency of that value among the window's literals of the previous parse, blended with the block's (prior
+ * weight LIT_PRIOR literals). litpre[i] = the price of src[0 .. i-1] as literals, 1/16 bit, modulo 2^32 (only
+ * differences are used). Integers only: the bytes must not depend on the floating point unit. */
+#define LIT_WIN 19
+#define LIT_PRE_MAX ((size_t)1 << 26)   /* levels 7-13: litpre on blocks up to 64 MB */
+#define LIT_PRIOR 32
+static int build_lit_price(const seq_collector_t* sc, const uint8_t* src, size_t n, unsigned* litpre)
+{
+    /* the literal counts of every window in one walk over the parse (2.2: was a byte map of the literal positions and a
+     * second pass over it; same counts, 4.7% of level 12's instructions on ait_F -> about half) */
+    const size_t nw = (n >> LIT_WIN) + 1;
+    uint32_t* const wh = (uint32_t*)calloc(nw * 256, sizeof(uint32_t));
+    if (!wh) return 0;
+    uint64_t g[256];
+    memset(g, 0, sizeof(g));
+    size_t nl = 0, abs = 0;
+    for (size_t i = 0; i < sc->n && abs < n; i++) {
+        const size_t ll = (size_t)sc->lit_lens[i];
+        const size_t e = abs + ll < n ? abs + ll : n;
+        for (size_t p = abs; p < e; p++) { g[src[p]]++; wh[(p >> LIT_WIN) * 256 + src[p]]++; }
+        nl += ll; abs += ll + (size_t)sc->match_lens[i];
+    }
+    /* p(c) = (h[c] * D + A * (2 g[c] + 1)) / ((t + A) * D), D = 2 (nl + 128): the block's (g + 1/2) / (nl + 128) as prior */
+    const uint64_t D = 2 * ((uint64_t)nl + 128);
+    unsigned acc = 0;
+    litpre[0] = 0;
+    for (size_t w0 = 0; w0 < n; w0 += (size_t)1 << LIT_WIN) {
+        const size_t w1 = w0 + ((size_t)1 << LIT_WIN) < n ? w0 + ((size_t)1 << LIT_WIN) : n;
+        const uint32_t* const h = wh + (w0 >> LIT_WIN) * 256;
+        uint64_t t = 0;
+        unsigned cost[256];
+        for (int c = 0; c < 256; c++) t += h[c];
+        const ebits_t lden = elog2((t + LIT_PRIOR) * D);
+        for (int c = 0; c < 256; c++) {
+            const ebits_t d = lden - elog2((uint64_t)h[c] * D + LIT_PRIOR * (2 * g[c] + 1));
+            cost[c] = d > 0 ? (unsigned)((d * 16 + 32768) >> 16) : 0;
+        }
+        for (size_t p = w0; p < w1; p++) { acc += cost[src[p]]; litpre[p + 1] = acc; }
+    }
+    free(wh);
+    return 1;
+}
+
+/* ================= adaptive block (flags 0x60, levels 14-15) =================
+ * The parse coded with an adaptive binary range coder (the model of LZMA: 11-bit probabilities, shift 5, normalised at
+ * 2^24), every model reset at the start of the block. Layout: [0x60][isize:4][props:1][range-coded stream].
+ * props = 0x80 + lc + 5 * lp + 25 * pb with lc + lp <= 4 and pb <= 4: bit 7 makes it an invalid lit_mode, so a decoder
+ * that does not know the block (bit 6 is ignored before 2.2) rejects it as a format 2 block. */
+#define RC_NB 11
+#define RC_MV 5
+#define RC_TOP (1u << 24)
+#define RC_ONE (1u << RC_NB)
+#define RC_LEN_MAX 273
+#define RC_FLAG 0x60
+typedef uint16_t rcp_t;
+typedef struct { rcp_t choice, choice2, low[16][8], mid[16][8], high[256]; } rc_lenc_t;
+typedef struct {
+    rcp_t isMatch[12][16], isRep[12], isRepG0[12], isRepG1[12], isRepG2[12], isRep0Long[12][16];
+    rcp_t slot[4][64], spec[114], align[16];
+    rc_lenc_t lm, lr;
+    rcp_t lit[0x300 << 4];
+} rc_model_t;
+typedef struct { int lc, lp, pb; } rc_props_t;
+static void rc_model_init(rc_model_t* m) { rcp_t* p = (rcp_t*)m; for (size_t i = 0; i < sizeof(*m) / sizeof(rcp_t); i++) p[i] = RC_ONE / 2; }
+static int rc_props_read(int b, rc_props_t* pr)
+{
+    if (!(b & 0x80)) return 0;
+    b &= 0x7F;
+    pr->lc = b % 5; pr->lp = (b / 5) % 5; pr->pb = b / 25;
+    return pr->pb <= 4 && pr->lc + pr->lp <= 4;
+}
+static unsigned rc_dslot(uint32_t d) { if (d < 4) return d; const unsigned hb = 31u - (unsigned)__builtin_clz(d); return 2 * hb + ((d >> (hb - 1)) & 1); }
+static inline unsigned rc_next_state_lit(unsigned st) { return st < 4 ? 0 : st < 10 ? st - 3 : st - 6; }
+
+/* encoder: a cost mode (no output, prices in 1/16 bit) shares the walk with the coder */
+typedef struct { uint64_t low; uint32_t range; uint8_t cache; uint64_t csize; uint8_t* out; uint8_t* oend; int err; } rc_enc_t;
+static void rc_shift(rc_enc_t* r)
+{
+    if ((uint32_t)r->low < 0xFF000000u || (r->low >> 32)) {
+        uint8_t c = r->cache;
+        do {
+            if (r->out >= r->oend) r->err = 1; else *r->out++ = (uint8_t)(c + (uint8_t)(r->low >> 32));
+            c = 0xFF;
+        } while (--r->csize);
+        r->cache = (uint8_t)(r->low >> 24);
+    }
+    r->csize++;
+    r->low = (uint32_t)r->low << 8;
+}
+static inline void rc_ebit(rc_enc_t* r, rcp_t* p, int b)
+{
+    const uint32_t bound = (r->range >> RC_NB) * *p;
+    if (!b) { r->range = bound; *p = (rcp_t)(*p + ((RC_ONE - *p) >> RC_MV)); }
+    else { r->low += bound; r->range -= bound; *p = (rcp_t)(*p - (*p >> RC_MV)); }
+    while (r->range < RC_TOP) { r->range <<= 8; rc_shift(r); }
+}
+static void rc_edirect(rc_enc_t* r, uint32_t v, int nb)
+{
+    for (int i = nb - 1; i >= 0; i--) {
+        r->range >>= 1;
+        if ((v >> i) & 1) r->low += r->range;
+        while (r->range < RC_TOP) { r->range <<= 8; rc_shift(r); }
+    }
+}
+static void rc_etree(rc_enc_t* r, rcp_t* p, int nb, unsigned s) { unsigned m = 1; for (int i = nb - 1; i >= 0; i--) { const int b = (s >> i) & 1; rc_ebit(r, &p[m], b); m = (m << 1) | (unsigned)b; } }
+static void rc_ertree(rc_enc_t* r, rcp_t* p, int nb, unsigned s) { unsigned m = 1; for (int i = 0; i < nb; i++) { const int b = s & 1; s >>= 1; rc_ebit(r, &p[m], b); m = (m << 1) | (unsigned)b; } }
+static void rc_elen(rc_enc_t* r, rc_lenc_t* c, unsigned len, unsigned ps)
+{
+    len -= 2;
+    if (len < 8) { rc_ebit(r, &c->choice, 0); rc_etree(r, c->low[ps], 3, len); }
+    else if (len < 16) { rc_ebit(r, &c->choice, 1); rc_ebit(r, &c->choice2, 0); rc_etree(r, c->mid[ps], 3, len - 8); }
+    else { rc_ebit(r, &c->choice, 1); rc_ebit(r, &c->choice2, 1); rc_etree(r, c->high, 8, len - 16); }
+}
+
+/* prices: LZMA's integer table, 1/16 bit for a probability (bit 0) */
+static uint16_t rc_price_tab[RC_ONE >> 4];
+static void rc_price_init(void)
+{
+    for (unsigned i = 0; i < (RC_ONE >> 4); i++) {
+        uint32_t w = (i << 4) + 8;
+        unsigned bits = 0;
+        for (int j = 0; j < 4; j++) {
+            w = w * w;
+            bits <<= 1;
+            while (w >= (1u << 16)) { w >>= 1; bits++; }
+        }
+        rc_price_tab[i] = (uint16_t)((RC_NB << 4) - 15 - bits);
+    }
+}
+static inline unsigned rc_pr(unsigned p, int b) { return rc_price_tab[(b ? RC_ONE - p : p) >> 4]; }
+static unsigned rc_ptree(const rcp_t* p, int nb, unsigned s) { unsigned m = 1, c = 0; for (int i = nb - 1; i >= 0; i--) { const int b = (s >> i) & 1; c += rc_pr(p[m], b); m = (m << 1) | (unsigned)b; } return c; }
+static unsigned rc_prtree(const rcp_t* p, int nb, unsigned s) { unsigned m = 1, c = 0; for (int i = 0; i < nb; i++) { const int b = s & 1; s >>= 1; c += rc_pr(p[m], b); m = (m << 1) | (unsigned)b; } return c; }
+static unsigned rc_plen(const rc_lenc_t* c, unsigned len, unsigned ps)
+{
+    len -= 2;
+    if (len < 8) return rc_pr(c->choice, 0) + rc_ptree(c->low[ps], 3, len);
+    if (len < 16) return rc_pr(c->choice, 1) + rc_pr(c->choice2, 0) + rc_ptree(c->mid[ps], 3, len - 8);
+    return rc_pr(c->choice, 1) + rc_pr(c->choice2, 1) + rc_ptree(c->high, 8, len - 16);
+}
+static unsigned rc_plit(const rcp_t* pr, unsigned sym, int matched, unsigned mb)
+{
+    unsigned c = 0;
+    if (!matched) return rc_ptree(pr, 8, sym);
+    unsigned offs = 0x100;
+    sym |= 0x100;
+    do {
+        mb <<= 1;
+        const unsigned mbit = mb & offs, idx = offs + mbit + (sym >> 8);
+        const int b = (sym >> 7) & 1;
+        sym <<= 1;
+        c += rc_pr(pr[idx], b);
+        offs &= ~(mb ^ sym);
+    } while (sym < 0x10000);
+    return c;
+}
+
+/* One walk over the parse. With r: codes it. Without (cost): only the model updates, into a coder that writes nothing,
+ * and cost->litpre[i] gets the running price of src[0..i-1] as literals: every position, coded as a literal or not,
+ * priced where the model stands at that point; plus the average price of the match flags. */
+struct rc_cost_s;
+typedef void (*rc_win_fn)(struct rc_cost_s* c, const rc_model_t* m, size_t pos);
+typedef struct rc_cost_s { unsigned* litpre; uint64_t flag_new, flag_rep; size_t n_new, n_rep; rc_win_fn win; size_t wnext; void* user; } rc_cost_t;
+static int rc_walk(const seq_collector_t* sc, const uint8_t* src, size_t n, rc_props_t pr, rc_model_t* m, rc_enc_t* r, rc_cost_t* cost)
+{
+    rc_enc_t sink = { 0, 0xFFFFFFFFu, 0, 1, NULL, NULL, 0 };
+    rc_enc_t* const e = r ? r : &sink;
+    rc_model_init(m);
+    unsigned st = 0;
+    uint32_t rep[4] = {1, 1, 1, 1};   /* as in LZMA: every rep starts at distance 1 */
+    size_t pos = 0;
+    const unsigned pbm = (1u << pr.pb) - 1, lpm = (1u << pr.lp) - 1;
+    unsigned acc = 0;
+    if (cost) cost->litpre[0] = 0;
+#define RC_LITCTX(q) (m->lit + 0x300 * ((((unsigned)(q) & lpm) << pr.lc) + ((q) ? (unsigned)src[(q) - 1] >> (8 - pr.lc) : 0u)))
+    for (size_t i = 0; i < sc->n; i++) {
+        const size_t ll = (size_t)sc->lit_lens[i];
+        size_t ml = (size_t)sc->match_lens[i];
+        const uint32_t of = (uint32_t)sc->offsets[i];
+        if (ll > n - pos || ml > n - pos - ll) return -1;
+        for (size_t k = 0; k < ll; k++, pos++) {
+            const unsigned ps = (unsigned)pos & pbm;
+            rcp_t* const lp = RC_LITCTX(pos);
+            const int matched = st >= 7;
+            const unsigned mb = matched ? src[pos - rep[0]] : 0;
+            if (cost) { acc += rc_pr(m->isMatch[st][ps], 0) + rc_plit(lp, src[pos], matched, mb); cost->litpre[pos + 1] = acc; }
+            rc_ebit(e, &m->isMatch[st][ps], 0);
+            unsigned sym = src[pos];
+            if (!matched) rc_etree(e, lp, 8, sym);
+            else {
+                unsigned offs = 0x100, mbb = mb;
+                sym |= 0x100;
+                do {
+                    mbb <<= 1;
+                    const unsigned mbit = mbb & offs, idx = offs + mbit + (sym >> 8);
+                    const int bit = (sym >> 7) & 1;
+                    sym <<= 1;
+                    rc_ebit(e, &lp[idx], bit);
+                    offs &= ~(mbb ^ sym);
+                } while (sym < 0x10000);
+            }
+            st = rc_next_state_lit(st);
+        }
+        int first = 1;
+        while (ml > 0) {
+            size_t len = ml > RC_LEN_MAX ? RC_LEN_MAX : ml;
+            if (ml - len == 1) len--;
+            const unsigned ps = (unsigned)pos & pbm;
+            int ri = -1;
+            if (!first) ri = 0;
+            else for (int k = 0; k < 4; k++) if (rep[k] == of) { ri = k; break; }
+            if (cost) {
+                for (size_t k = 0; k < len; k++) {   /* the positions inside the match, as plain literals after a literal */
+                    const size_t q = pos + k;
+                    acc += rc_pr(m->isMatch[0][(unsigned)q & pbm], 0) + rc_ptree(RC_LITCTX(q), 8, src[q]);
+                    cost->litpre[q + 1] = acc;
+                }
+                if (ri < 0) { cost->flag_new += rc_pr(m->isMatch[st][ps], 1) + rc_pr(m->isRep[st], 0); cost->n_new++; }
+                else if (first) {
+                    cost->flag_rep += rc_pr(m->isMatch[st][ps], 1) + rc_pr(m->isRep[st], 1) +
+                        (ri == 0 ? rc_pr(m->isRepG0[st], 0) + rc_pr(m->isRep0Long[st][ps], 1) : rc_pr(m->isRepG0[st], 1) + 32);
+                    cost->n_rep++;
+                }
+            }
+            rc_ebit(e, &m->isMatch[st][ps], 1);
+            if (ri < 0) {
+                if (of == 0 || of > pos) return -1;
+                rc_ebit(e, &m->isRep[st], 0);
+                rc_elen(e, &m->lm, (unsigned)len, ps);
+                const uint32_t d = of - 1;
+                const unsigned sl = rc_dslot(d);
+                rc_etree(e, m->slot[len - 2 < 3 ? len - 2 : 3], 6, sl);
+                if (sl >= 4) {
+                    const unsigned fb = (sl >> 1) - 1;
+                    const uint32_t base = (2u | (sl & 1)) << fb, rr = d - base;
+                    if (sl < 14) rc_ertree(e, m->spec + base - sl - 1, (int)fb, rr);
+                    else { rc_edirect(e, rr >> 4, (int)fb - 4); rc_ertree(e, m->align, 4, rr & 15); }
+                }
+                rep[3] = rep[2]; rep[2] = rep[1]; rep[1] = rep[0]; rep[0] = of;
+                st = st < 7 ? 7 : 10;
+            } else {
+                rc_ebit(e, &m->isRep[st], 1);
+                if (ri == 0) { rc_ebit(e, &m->isRepG0[st], 0); rc_ebit(e, &m->isRep0Long[st][ps], 1); }
+                else {
+                    rc_ebit(e, &m->isRepG0[st], 1);
+                    if (ri == 1) rc_ebit(e, &m->isRepG1[st], 0);
+                    else { rc_ebit(e, &m->isRepG1[st], 1); rc_ebit(e, &m->isRepG2[st], ri - 2); }
+                    const uint32_t x = rep[ri];
+                    for (int k = ri; k > 0; k--) rep[k] = rep[k - 1];
+                    rep[0] = x;
+                }
+                rc_elen(e, &m->lr, (unsigned)len, ps);
+                st = st < 7 ? 8 : 11;
+            }
+            pos += len;
+            ml -= len;
+            first = 0;
+        }
+        if (cost && cost->win && pos >= cost->wnext) cost->win(cost, m, pos);
+    }
+    if (cost && cost->win && pos == n) cost->win(cost, m, SIZE_MAX);   /* the last windows */
+#undef RC_LITCTX
+    return pos == n ? 0 : -1;
+}
+
+static rc_model_t* rc_model_alloc(void) { return (rc_model_t*)malloc(sizeof(rc_model_t)); }
+
+/* the block, or 0 when it does not fit in cap */
+static size_t rc_encode_block(const seq_collector_t* sc, const uint8_t* src, size_t n, rc_props_t pr, uint8_t* dst, size_t cap)
+{
+    if (cap < 16 || n > 0xFFFFFFFFu) return 0;
+    rc_model_t* const m = rc_model_alloc();
+    if (!m) return 0;
+    uint8_t* p = dst;
+    w8(&p, RC_FLAG);
+    w32le(&p, (uint32_t)n);
+    w8(&p, 0x80 + pr.lc + 5 * pr.lp + 25 * pr.pb);
+    rc_enc_t r = { 0, 0xFFFFFFFFu, 0, 1, p, dst + cap, 0 };
+    const int bad = rc_walk(sc, src, n, pr, m, &r, NULL);
+    for (int k = 0; k < 5; k++) rc_shift(&r);
+    free(m);
+    return bad || r.err ? 0 : (size_t)(r.out - dst);
+}
+
+/* level 15: the props (lc, lp, pb) that code a parse smallest. The literal probabilities are indexed by lc and lp alone,
+ * every other probability by pb (and the state) alone, so for a given parse the coded size splits into L(lc, lp) + M(pb):
+ * one walk prices the parse under every (lc, lp) with lp <= RC_PICK_LP and every pb at once (LZMA's integer price table,
+ * 1/16 bit), and the pair of minima is the pick. The pick is then coded, and kept only when it is smaller than the
+ * props given (the prices are not the coder's exact sizes). Integers only; ties keep the earlier candidate. */
+#define RC_PICK_LP 2
+#define RC_PICK_NL ((5 + 4 + 3 + 2 + 1) - (4 - RC_PICK_LP) * ((4 - RC_PICK_LP) + 1) / 2 )
+static inline unsigned rc_pu(rcp_t* p, int b)
+{
+    const unsigned c = rc_pr(*p, b);
+    if (!b) *p = (rcp_t)(*p + ((RC_ONE - *p) >> RC_MV)); else *p = (rcp_t)(*p - (*p >> RC_MV));
+    return c;
+}
+static unsigned rc_putree(rcp_t* p, int nb, unsigned s) { unsigned m = 1, c = 0; for (int i = nb - 1; i >= 0; i--) { const int b = (s >> i) & 1; c += rc_pu(&p[m], b); m = (m << 1) | (unsigned)b; } return c; }
+static unsigned rc_purtree(rcp_t* p, int nb, unsigned s) { unsigned m = 1, c = 0; for (int i = 0; i < nb; i++) { const int b = s & 1; s >>= 1; c += rc_pu(&p[m], b); m = (m << 1) | (unsigned)b; } return c; }
+static unsigned rc_pulen(rc_lenc_t* c, unsigned len, unsigned ps)
+{
+    len -= 2;
+    if (len < 8) return rc_pu(&c->choice, 0) + rc_putree(c->low[ps], 3, len);
+    if (len < 16) return rc_pu(&c->choice, 1) + rc_pu(&c->choice2, 0) + rc_putree(c->mid[ps], 3, len - 8);
+    return rc_pu(&c->choice, 1) + rc_pu(&c->choice2, 1) + rc_putree(c->high, 8, len - 16);
+}
+static unsigned rc_pulit(rcp_t* lp, unsigned sym, int matched, unsigned mb)
+{
+    if (!matched) return rc_putree(lp, 8, sym);
+    unsigned c = 0, offs = 0x100;
+    sym |= 0x100;
+    do {
+        mb <<= 1;
+        const unsigned mbit = mb & offs, idx = offs + mbit + (sym >> 8);
+        const int b = (sym >> 7) & 1;
+        sym <<= 1;
+        c += rc_pu(&lp[idx], b);
+        offs &= ~(mb ^ sym);
+    } while (sym < 0x10000);
+    return c;
+}
+/* the non-literal part of the model, one per pb */
+typedef struct {
+    rcp_t isMatch[12][16], isRep[12], isRepG0[12], isRepG1[12], isRepG2[12], isRep0Long[12][16];
+    rcp_t slot[4][64], spec[114], align[16];
+    rc_lenc_t lm, lr;
+} rc_mmodel_t;
+/* lcost[k] for the k-th (lc, lp) (lp outer, lc inner, lc + lp <= 4, lp <= RC_PICK_LP), mcost[pb]; 0 on success */
+static int rc_props_cost(const seq_collector_t* sc, const uint8_t* src, size_t n, uint64_t* lcost, uint64_t* mcost)
+{
+    int klc[RC_PICK_NL], klp[RC_PICK_NL], nk = 0;
+    size_t koff[RC_PICK_NL + 1];
+    koff[0] = 0;
+    for (int lp = 0; lp <= RC_PICK_LP; lp++) for (int lc = 0; lc + lp <= 4; lc++) {
+        klc[nk] = lc; klp[nk] = lp; koff[nk + 1] = koff[nk] + ((size_t)0x300 << (lc + lp)); nk++;
+    }
+    rcp_t* const lit = (rcp_t*)malloc(koff[nk] * sizeof(rcp_t));
+    rc_mmodel_t* const mm = (rc_mmodel_t*)malloc(5 * sizeof(rc_mmodel_t));
+    if (!lit || !mm) { free(lit); free(mm); return -1; }
+    for (size_t i = 0; i < koff[nk]; i++) lit[i] = RC_ONE / 2;
+    { rcp_t* p = (rcp_t*)mm; for (size_t i = 0; i < 5 * sizeof(rc_mmodel_t) / sizeof(rcp_t); i++) p[i] = RC_ONE / 2; }
+    for (int k = 0; k < nk; k++) lcost[k] = 0;
+    for (int b = 0; b < 5; b++) mcost[b] = 0;
+    unsigned st = 0;
+    uint32_t rep[4] = {1, 1, 1, 1};
+    size_t pos = 0;
+    int bad = 0;
+    for (size_t i = 0; i < sc->n && !bad; i++) {
+        const size_t ll = (size_t)sc->lit_lens[i];
+        size_t ml = (size_t)sc->match_lens[i];
+        const uint32_t of = (uint32_t)sc->offsets[i];
+        if (ll > n - pos || ml > n - pos - ll) { bad = 1; break; }
+        for (size_t k = 0; k < ll; k++, pos++) {
+            const int matched = st >= 7;
+            const unsigned mb = matched ? src[pos - rep[0]] : 0, prev = pos ? src[pos - 1] : 0;
+            for (int b = 0; b < 5; b++) mcost[b] += rc_pu(&mm[b].isMatch[st][pos & ((1u << b) - 1)], 0);
+            for (int c = 0; c < nk; c++) {
+                rcp_t* const lp = lit + koff[c] + 0x300 * (((pos & ((1u << klp[c]) - 1)) << klc[c]) + (prev >> (8 - klc[c])));
+                lcost[c] += rc_pulit(lp, src[pos], matched, mb);
+            }
+            st = rc_next_state_lit(st);
+        }
+        int first = 1;
+        while (ml > 0) {
+            size_t len = ml > RC_LEN_MAX ? RC_LEN_MAX : ml;
+            if (ml - len == 1) len--;
+            int ri = -1;
+            if (!first) ri = 0;
+            else for (int k = 0; k < 4; k++) if (rep[k] == of) { ri = k; break; }
+            if (ri < 0 && (of == 0 || of > pos)) { bad = 1; break; }
+            for (int b = 0; b < 5; b++) {
+                rc_mmodel_t* const m = &mm[b];
+                const unsigned ps = (unsigned)pos & ((1u << b) - 1);
+                uint64_t c = rc_pu(&m->isMatch[st][ps], 1);
+                if (ri < 0) {
+                    c += rc_pu(&m->isRep[st], 0) + rc_pulen(&m->lm, (unsigned)len, ps);
+                    const uint32_t d = of - 1;
+                    const unsigned sl = rc_dslot(d);
+                    c += rc_putree(m->slot[len - 2 < 3 ? len - 2 : 3], 6, sl);
+                    if (sl >= 4) {
+                        const unsigned fb = (sl >> 1) - 1;
+                        const uint32_t base = (2u | (sl & 1)) << fb, rr = d - base;
+                        if (sl < 14) c += rc_purtree(m->spec + base - sl - 1, (int)fb, rr);
+                        else c += 16u * (fb - 4) + rc_purtree(m->align, 4, rr & 15);
+                    }
+                } else {
+                    c += rc_pu(&m->isRep[st], 1);
+                    if (ri == 0) c += rc_pu(&m->isRepG0[st], 0) + rc_pu(&m->isRep0Long[st][ps], 1);
+                    else {
+                        c += rc_pu(&m->isRepG0[st], 1);
+                        if (ri == 1) c += rc_pu(&m->isRepG1[st], 0);
+                        else c += rc_pu(&m->isRepG1[st], 1) + rc_pu(&m->isRepG2[st], ri - 2);
+                    }
+                    c += rc_pulen(&m->lr, (unsigned)len, ps);
+                }
+                mcost[b] += c;
+            }
+            if (ri < 0) { rep[3] = rep[2]; rep[2] = rep[1]; rep[1] = rep[0]; rep[0] = of; st = st < 7 ? 7 : 10; }
+            else {
+                const uint32_t x = rep[ri];
+                for (int k = ri; k > 0; k--) rep[k] = rep[k - 1];
+                rep[0] = x;
+                st = st < 7 ? 8 : 11;
+            }
+            pos += len;
+            ml -= len;
+            first = 0;
+        }
+    }
+    free(lit); free(mm);
+    return bad || pos != n ? -1 : 0;
+}
+static rc_props_t rc_pick_props(const seq_collector_t* sc, const uint8_t* src, size_t n, rc_props_t pr)
+{
+    uint64_t lc[RC_PICK_NL], mc[5];
+    if (rc_props_cost(sc, src, n, lc, mc)) return pr;
+    int bk = 0, bp = 0, k = 0;
+    rc_props_t q = pr;
+    for (int lp = 0; lp <= RC_PICK_LP; lp++) for (int c = 0; c + lp <= 4; c++, k++)
+        if (lc[k] < lc[bk]) { bk = k; q.lc = c; q.lp = lp; }
+    if (bk == 0) { q.lc = 0; q.lp = 0; }
+    for (int b = 1; b < 5; b++) if (mc[b] < mc[bp]) bp = b;
+    q.pb = bp;
+    if (q.lc == pr.lc && q.lp == pr.lp && q.pb == pr.pb) return pr;
+    const size_t cap = n + (n >> 3) + 1024;
+    uint8_t* const buf = (uint8_t*)malloc(cap);
+    if (!buf) return pr;
+    const size_t a = rc_encode_block(sc, src, n, pr, buf, cap), b = rc_encode_block(sc, src, n, q, buf, cap);
+    free(buf);
+    return b && (a == 0 || b < a) ? q : pr;
+}
+
+#include "lz6rcopt.h"
+
+/* the decoder reads past the end of the stream as zeros and fails the block if it did */
+/* Decoder speed techniques adapted from liblzma 5.8 (xz, 0BSD: range_decoder.h, lzma_decoder.c) and the LZMA SDK (public domain):
+ * - a "fast" input path without per-byte bound checks (liblzma's LZMA_IN_REQUIRED): one loop iteration consumes at most
+ *   RCD_IN_MAX bytes (at most one per decoded bit), so while more than that remains the normalisation reads unchecked; the last
+ *   bytes of the stream are copied into a zero-padded local buffer and decoding switches to it, which reads past the end as zeros
+ *   exactly like the checked form. A block that has read past the end is decoded on (the pointer is held inside the zeros of
+ *   the buffer) and fails at the end, as in the reference: the same result (0) and the same bytes in dst. The direct bits of
+ *   a distance may peek up to 3 bytes beyond the ones they consume (inside both buffers).
+ * - branchless bits for the trees (lengths, slots, literals, reverse trees) with the probabilities of both children loaded
+ *   before the bit is known, and the matched literal with both possible next nodes loaded (liblzma's x86-64 asm bittree);
+ *   the bit is written in two halves (RCD_K, RCD_U) with the selections between them, so that gcc takes them from the flags of
+ *   the comparison (cmov) before the normalisation clobbers them; the prob update p -= (p + (bit ? 0 : OFFSET)) >> 5 is a
+ *   selection too. Every ternary form tried compiled to a branch with gcc -O2: keep the mask forms.
+ * - tree indices are size_t (addressing modes, no zero extension); the literal context in the LZMA SDK form (one multiply).
+ * - selections in the add form a + ((b - a) & mask) (one cmov with gcc, as in the LZMA SDK asm), except the prob update.
+ * - the direct bits of long distances without a loop: see the comment there.
+ * - match copies exactly as the reference (8 bytes at a time), so dst gets the same bytes on a failing block too. */
+#define RCD_IN_MAX 64                                  /* >= the bits of one loop iteration: 1+1+10+6+26+4 = 48 */
+#define RCD_OFS ((1u << RC_MV) - 1u - RC_ONE)          /* liblzma's RC_BIT_MODEL_OFFSET (mod 2^32) */
+#define RCD_NORM do { if (range < RC_TOP) { range <<= 8; code = (code << 8) | (uint32_t)*in++; } } while (0)
+#define RCD_BIT(p, b) do { rcp_t* const pp_ = (p); const uint32_t pv_ = *pp_, bound_ = (range >> RC_NB) * pv_; \
+    if (code < bound_) { range = bound_; *pp_ = (rcp_t)(pv_ + ((RC_ONE - pv_) >> RC_MV)); (b) = 0; } \
+    else { range -= bound_; code -= bound_; *pp_ = (rcp_t)(pv_ - (pv_ >> RC_MV)); (b) = 1; } RCD_NORM; } while (0)
+/* branchless bit with the prob value pv already loaded: mk_ = 0 / ~0 for a bit 0 / 1; stores the updated prob to *(pp) */
+#define RCD_CBM(pp, pv, mk_) do { const uint32_t bd_ = (range >> RC_NB) * (pv); \
+    mk_ = 0u - (uint32_t)(code >= bd_); \
+    range = (bd_ & ~mk_) | ((range - bd_) & mk_); code -= bd_ & mk_; \
+    *(pp) = (rcp_t)((pv) - (((pv) + (RCD_OFS & ~mk_)) >> RC_MV)); RCD_NORM; } while (0)
+/* a branchless bit in two halves, so that the selections that depend on the bit can be written between them: gcc then
+ * takes them from the flags of the comparison (cmov) before the normalisation clobbers them. k_ = ~0 when the bit is 1. */
+#define RCD_K(pv, bd_, k_) const uint32_t bd_ = (range >> RC_NB) * (pv); const uint32_t k_ = 0u - (uint32_t)(code >= bd_)
+#define RCD_U(pp, pv, bd_, k_) do { const uint32_t px_ = RCD_SELX((pv) + RCD_OFS, (pv), k_); \
+    range = (bd_ & ~k_) | ((range - bd_) & k_); code -= bd_ & k_; \
+    *(pp) = (rcp_t)((pv) - (px_ >> RC_MV)); RCD_NORM; } while (0)
+#define RCD_SELX(a, b, k_) ((a) ^ (((a) ^ (b)) & (k_)))   /* k_ ? b : a (gives lea+cmov for the prob update) */
+#define RCD_SEL(a, b, k_) ((a) + (((b) - (a)) & (k_)))   /* k_ ? b : a (one cmov with gcc; LZMA SDK asm style) */
+/* one tree step, the children of s_ loaded before the bit */
+#define RCD_TSTEP(pr, s_, pv_) do { const uint32_t n0_ = (pr)[2 * (s_)], n1_ = (pr)[2 * (s_) + 1]; \
+    RCD_K(pv_, bd_, k_); const uint32_t np_ = RCD_SEL(n0_, n1_, k_); \
+    RCD_U(&(pr)[s_], pv_, bd_, k_); (s_) = 2 * (s_) + (k_ & 1u); (pv_) = np_; } while (0)
+/* tree indices are size_t: the two preloads and the store then use addressing modes (no zero extension) */
+#define RCD_TLAST(pr, s_, pv_) do { RCD_K(pv_, bd_, k_); RCD_U(&(pr)[s_], pv_, bd_, k_); (s_) = 2 * (s_) + (k_ & 1u); } while (0)
+#define RCD_TREE3(pr, out) do { size_t s_ = 1; uint32_t pv_ = (pr)[1]; \
+    RCD_TSTEP(pr, s_, pv_); RCD_TSTEP(pr, s_, pv_); RCD_TLAST(pr, s_, pv_); (out) = (unsigned)s_ - 8; } while (0)
+#define RCD_TREE6(pr, out) do { size_t s_ = 1; uint32_t pv_ = (pr)[1]; \
+    RCD_TSTEP(pr, s_, pv_); RCD_TSTEP(pr, s_, pv_); RCD_TSTEP(pr, s_, pv_); RCD_TSTEP(pr, s_, pv_); RCD_TSTEP(pr, s_, pv_); \
+    RCD_TLAST(pr, s_, pv_); (out) = (unsigned)s_ - 64; } while (0)
+#define RCD_TREE8(pr, out) do { size_t s_ = 1; uint32_t pv_ = (pr)[1]; \
+    RCD_TSTEP(pr, s_, pv_); RCD_TSTEP(pr, s_, pv_); RCD_TSTEP(pr, s_, pv_); RCD_TSTEP(pr, s_, pv_); RCD_TSTEP(pr, s_, pv_); \
+    RCD_TSTEP(pr, s_, pv_); RCD_TSTEP(pr, s_, pv_); RCD_TLAST(pr, s_, pv_); (out) = (unsigned)s_ - 256; } while (0)
+/* reverse tree, nb >= 1 bits; preloads the children like the trees, except at the last bit (they would be outside the tree) */
+#define RCD_RTREE(pr, nb, out) do { size_t s_ = 1; unsigned r_ = 0; uint32_t pv_ = (pr)[1]; int i_ = 0; \
+    for (; i_ < (nb) - 1; i_++) { const uint32_t n0_ = (pr)[2 * s_], n1_ = (pr)[2 * s_ + 1]; \
+        RCD_K(pv_, bd_, kk_); const uint32_t np_ = RCD_SEL(n0_, n1_, kk_); RCD_U(&(pr)[s_], pv_, bd_, kk_); \
+        s_ = 2 * s_ + (kk_ & 1u); r_ |= (kk_ & 1u) << i_; pv_ = np_; } \
+    { RCD_K(pv_, bd_, kk_); RCD_U(&(pr)[s_], pv_, bd_, kk_); r_ |= (kk_ & 1u) << i_; } (out) = r_; } while (0)
+#define RCD_LEN(c, ps, out) do { unsigned b_, v_; RCD_BIT(&(c)->choice, b_); \
+    if (!b_) { RCD_TREE3((c)->low[ps], v_); (out) = 2 + v_; } \
+    else { RCD_BIT(&(c)->choice2, b_); if (!b_) { RCD_TREE3((c)->mid[ps], v_); (out) = 10 + v_; } else { RCD_TREE8((c)->high, v_); (out) = 18 + v_; } } } while (0)
+static size_t rc_decode_block(const uint8_t* src, size_t srcSize, uint8_t* o, size_t dstCap)
+{
+    if (srcSize < 6) return 0;
+    const size_t n = (size_t)src[1] | ((size_t)src[2] << 8) | ((size_t)src[3] << 16) | ((size_t)src[4] << 24);
+    rc_props_t pr;
+    if (n > dstCap || !rc_props_read(src[5], &pr)) return 0;
+    if (n == 0) return 0;
+    rc_model_t* const m = rc_model_alloc();
+    if (!m) return 0;
+    rc_model_init(m);
+    /* input: [in, lim) is read unchecked while in < lim at the top of an iteration; tail[] holds the last bytes and zeros */
+    uint8_t tail[2 * RCD_IN_MAX + 16];
+    const uint8_t* in;
+    const uint8_t* lim;          /* switch to tail[] (or fail) when in >= lim at the top of an iteration */
+    const uint8_t* tbase;        /* where tail[0] is in src */
+    size_t keep;                 /* the stream bytes copied to tail[] */
+    int intail;
+    {
+        const size_t rest = srcSize - 6;
+        keep = rest <= RCD_IN_MAX + 8 ? rest : RCD_IN_MAX;
+        tbase = src + srcSize - keep;
+        memcpy(tail, tbase, keep);
+        memset(tail + keep, 0, sizeof(tail) - keep);
+        if (keep == rest) { in = tail; intail = 1; lim = tail + keep + 1; }
+        else { in = src + 6; intail = 0; lim = tbase; }
+    }
+    uint32_t range = 0xFFFFFFFFu, code = 0;
+    for (int k = 0; k < 5; k++) code = (code << 8) | (uint32_t)*in++;
+    const unsigned pbm = (1u << pr.pb) - 1;
+    const unsigned lc = (unsigned)pr.lc;
+    const unsigned lpmask = (0x100u << pr.lp) - (0x100u >> pr.lc);
+    const size_t lmul = (size_t)3 << lc;
+    unsigned st = 0, prev = 0;
+    uint32_t rep0 = 1, rep1 = 1, rep2 = 1, rep3 = 1;   /* as in LZMA: every rep starts at distance 1 */
+    size_t pos = 0;
+    int bad = 0, past = 0;
+    while (pos < n) {
+        if (LZ6SEQ_UNLIKELY(in >= lim)) {
+            if (!intail) { in = tail + (in - tbase); intail = 1; lim = tail + RCD_IN_MAX + 1; }
+            if (in >= lim) {   /* read past the end of the stream: the block fails, but it is decoded on (reading zeros, which
+                                * tail[] holds from lim - 1 on) like the reference, so dst gets the same bytes */
+                past = 1; in = lim;
+            }
+        }
+        const unsigned ps = (unsigned)pos & pbm;
+        unsigned b;
+        RCD_BIT(&m->isMatch[st][ps], b);
+        if (!b) {
+            rcp_t* const lp = m->lit + (size_t)((((unsigned)pos << 8) + prev) & lpmask) * lmul;   /* LZMA SDK form, * 0x300 >> (8 - lc) */
+            unsigned sym;
+            if (st < 7) {
+                RCD_TREE8(lp, sym);
+            } else {
+                /* matched literal; the probabilities of both possible next nodes are loaded before the bit is known */
+                unsigned mb = (unsigned)o[pos - rep0] << 1, offs = 0x100;
+                sym = 1;
+                uint32_t v = lp[offs + (mb & offs) + 1];
+                rcp_t* q = &lp[offs + (mb & offs) + 1];
+                for (int i = 0; i < 7; i++) {
+                    const unsigned mbit = mb & offs;
+                    mb <<= 1;
+                    const unsigned o0 = offs & ~mbit, o1 = offs & mbit;          /* offs after a 0 / a 1 */
+                    const size_t i0 = (size_t)(o0 + (mb & o0)) + 2 * sym, i1 = (size_t)(o1 + (mb & o1)) + 2 * sym + 1;
+                    const uint32_t v0 = lp[i0], v1 = lp[i1];
+                    RCD_K(v, bd, mk);
+                    const uint32_t nv = RCD_SEL(v0, v1, mk);
+                    rcp_t* const nq = lp + RCD_SEL(i0, i1, (size_t)(int32_t)mk);
+                    offs = RCD_SEL(o0, o1, mk);
+                    RCD_U(q, v, bd, mk);
+                    sym = (sym << 1) + (mk & 1u);
+                    v = nv; q = nq;
+                }
+                { uint32_t mk; RCD_CBM(q, v, mk); sym = (sym << 1) + (mk & 1u); }
+                sym -= 0x100;
+            }
+            o[pos++] = (uint8_t)sym;
+            prev = sym;
+            st = rc_next_state_lit(st);
+            continue;
+        }
+        unsigned len;
+        RCD_BIT(&m->isRep[st], b);
+        if (!b) {
+            RCD_LEN(&m->lm, ps, len);
+            unsigned sl;
+            RCD_TREE6(m->slot[len - 2 < 3 ? len - 2 : 3], sl);
+            uint32_t dist;
+            if (sl < 4) dist = sl;
+            else {
+                const unsigned fb = (sl >> 1) - 1;
+                dist = (2u | (sl & 1)) << fb;
+                if (sl < 14) { unsigned v; RCD_RTREE(m->spec + dist - sl - 1, (int)fb, v); dist += v; }
+                else {
+                    /* direct bits. In the reference form (sign of code - range) one bit at a time, with a normalisation
+                     * check per bit. Faster form, used when code < range (always, unless the first bytes of the stream
+                     * were corrupt; then the sign test equals a plain compare, since code < 2 * range after the halving
+                     * and range < 2^31):
+                     * - range only halves here and is >= 2^24 on entry, so the normalisations fall at known bits:
+                     *   after c0 = (top bit of range) - 23 bits, then every 8 bits.
+                     * - the first L = min(N, c0) bits (truncating halvings, no normalisation among them): 8 fixed
+                     *   steps of a conditional subtract with range scaled by 2^(8-L); the first 8-L steps decode 0 and
+                     *   change nothing (range is then > code), the last L are the real ones.
+                     * - after the first normalisation range = R1 = (R >> c0) << 8 has 8 low zero bits, so the M = N - c0
+                     *   remaining bits halve it exactly: with the K = M / 8 bytes of their normalisations appended to
+                     *   code (X) and D = R1 >> (M % 8), they are the M-bit quotient of a long division, X / D, and code
+                     *   becomes X % D, range D. The quotient is estimated in double precision (exact to +-1: X < 2^56,
+                     *   q < 2^26) and corrected with integer arithmetic, so the result never depends on the FPU. */
+                    uint32_t v;
+                    const unsigned N = fb - 4;                                   /* 2 .. 26 */
+                    if (LZ6SEQ_UNLIKELY(code >= range)) {
+                        v = 0;
+                        for (unsigned i = 0; i < N; i++) {
+                            range >>= 1;
+                            const uint32_t t = (code - range) >> 31;   /* 1: code < range */
+                            code -= range & (t - 1);
+                            v = (v << 1) | (1u - t);
+                            RCD_NORM;
+                        }
+                    } else {
+                        const unsigned c0 = (31u - (unsigned)__builtin_clz(range)) - 23u;   /* 1 .. 8 */
+                        const unsigned L = N < c0 ? N : c0;
+                        uint64_t r8 = (uint64_t)range << (8 - L), c8 = code;
+                        uint32_t cb = 0;
+#define RCD_DSTEP do { r8 >>= 1; const unsigned t_ = c8 >= r8; const uint64_t d_ = c8 - r8; c8 = t_ ? d_ : c8; cb = 2 * cb + t_; } while (0)
+                        RCD_DSTEP; RCD_DSTEP; RCD_DSTEP; RCD_DSTEP; RCD_DSTEP; RCD_DSTEP; RCD_DSTEP; RCD_DSTEP;
+#undef RCD_DSTEP
+                        range = (uint32_t)r8; code = (uint32_t)c8;
+                        v = cb;
+                        if (N >= c0 && LZ6SEQ_UNLIKELY(code >= range)) {
+                            /* a corrupt stream can leave code == range (code = range - 1 with an odd range before a
+                             * halving): the long division would differ, so the rest bit by bit, as the reference */
+                            range <<= 8; code = (code << 8) | (uint32_t)*in++;
+                            for (unsigned i = c0; i < N; i++) {
+                                range >>= 1;
+                                const uint32_t t = (code - range) >> 31;
+                                code -= range & (t - 1);
+                                v = (v << 1) | (1u - t);
+                                RCD_NORM;
+                            }
+                        } else if (N >= c0) {
+                            const unsigned M = N - c0, K = M >> 3;             /* M <= 25, K <= 3 */
+                            const uint32_t R1 = range << 8;
+                            const uint64_t X = ((((uint64_t)code << 8 | in[0]) << 24) | ((uint32_t)in[1] << 16) |
+                                                ((uint32_t)in[2] << 8) | in[3]) >> (24 - 8 * K);
+                            in += 1 + K;
+                            const uint32_t D = R1 >> (M & 7);
+                            int64_t q = (int64_t)(int32_t)((double)(int64_t)X / (double)D);
+                            int64_t r = (int64_t)X - q * (int64_t)D;
+                            if (r < 0) { q--; r += D; } else if (r >= (int64_t)D) { q++; r -= D; }
+                            v = (v << M) | (uint32_t)q;
+                            code = (uint32_t)r; range = D;
+                        }
+                    }
+                    unsigned a;
+                    RCD_RTREE(m->align, 4, a);
+                    dist += (v << 4) + a;
+                }
+            }
+            if ((size_t)dist >= pos) { bad = 1; break; }
+            rep3 = rep2; rep2 = rep1; rep1 = rep0; rep0 = dist + 1;
+            st = st < 7 ? 7 : 10;
+        } else {
+            RCD_BIT(&m->isRepG0[st], b);
+            if (!b) {
+                RCD_BIT(&m->isRep0Long[st][ps], b);
+                if (!b) {   /* one byte at rep0 (LZMA's short rep; lz6 does not write it) */
+                    if ((size_t)rep0 > pos) { bad = 1; break; }
+                    prev = o[pos] = o[pos - rep0];
+                    pos++;
+                    st = st < 7 ? 9 : 11;
+                    continue;
+                }
+            } else {
+                uint32_t x;
+                RCD_BIT(&m->isRepG1[st], b);
+                if (!b) x = rep1;
+                else {
+                    RCD_BIT(&m->isRepG2[st], b);
+                    if (!b) x = rep2;
+                    else { x = rep3; rep3 = rep2; }
+                    rep2 = rep1;
+                }
+                rep1 = rep0; rep0 = x;
+            }
+            RCD_LEN(&m->lr, ps, len);
+            st = st < 7 ? 8 : 11;
+        }
+        if ((size_t)rep0 > pos || len > n - pos) { bad = 1; break; }
+        uint8_t* w = o + pos;
+        const uint8_t* q = w - rep0;
+        pos += len;
+        if (rep0 >= 8 && n - pos >= 8) {   /* 8 bytes at a time; may write up to 7 bytes past the match, inside the block */
+            uint8_t* const we = w + len;
+            do { memcpy(w, q, 8); w += 8; q += 8; } while (w < we);
+        } else {
+            for (unsigned k = 0; k < len; k++) w[k] = q[k];
+        }
+        prev = o[pos - 1];
+    }
+    free(m);
+    if (bad || past) return 0;
+    if (intail && in > tail + keep) return 0;   /* outside the tail, in < tbase */
+    return n;
+}
+#undef RCD_IN_MAX
+#undef RCD_OFS
+#undef RCD_NORM
+#undef RCD_BIT
+#undef RCD_CBM
+#undef RCD_TSTEP
+#undef RCD_K
+#undef RCD_U
+#undef RCD_SEL
+#undef RCD_TLAST
+#undef RCD_TREE3
+#undef RCD_TREE6
+#undef RCD_TREE8
+#undef RCD_RTREE
+#undef RCD_LEN
+
+/* parser prices from a model state; fnew / frep: the average price of the flags of a new offset / a rep0 */
+typedef struct { rc_props_t pr; LZ6HC_seqPrice* tab; unsigned wl; size_t nw, done; uint64_t fn0, fr0; size_t nn0, nr0; } rc_winctx_t;
+static void rc_tables(const rc_model_t* m, rc_props_t pr, unsigned fnew, unsigned frep, LZ6HC_seqPrice* sp)
+{
+    const unsigned nps = 1u << pr.pb;
+    for (int k = 0; k <= LZ6HC_SP_LEN; k++) sp->ll[k] = 0;   /* the literals carry their flags */
+    unsigned lp[RC_LEN_MAX + 1], rp[RC_LEN_MAX + 1];
+    for (unsigned l = 2; l <= RC_LEN_MAX; l++) {
+        unsigned a = 0, b = 0;
+        for (unsigned s = 0; s < nps; s++) { a += rc_plen(&m->lm, l, s); b += rc_plen(&m->lr, l, s); }
+        lp[l] = a / nps; rp[l] = b / nps;
+    }
+    for (int k = 0; k <= LZ6HC_SP_LEN; k++) {
+        if (k < 3) { sp->ml[k] = 1u << 16; continue; }
+        unsigned ml = (unsigned)k, cst = 0;
+        int first = 1;
+        while (ml > 0) {
+            unsigned len = ml > RC_LEN_MAX ? RC_LEN_MAX : ml;
+            if (ml - len == 1) len--;
+            cst += first ? lp[len] : frep + rp[len];
+            ml -= len; first = 0;
+        }
+        sp->ml[k] = cst;
+    }
+    {   /* rep0: its flags, and the difference of the rep length coder from the match one (taken at length 4) */
+        const int dr = (int)rp[4] - (int)lp[4];
+        sp->rep0 = (unsigned)((int)frep + dr > 0 ? (int)frep + dr : 1);
+        sp->rep1 = sp->rep2 = sp->rep0;
+    }
+    for (int b = 0; b < 25; b++)
+        for (int l = 0; l < 8; l++) {
+            uint64_t sum = 0; unsigned cnt = 0;
+            const uint32_t lo = 1u << b, span = lo;
+            const unsigned step = span >= 64 ? span / 64 : 1;
+            for (uint32_t off = lo; off < lo + span; off += step) {
+                const uint32_t o2 = (off & ~7u) | (uint32_t)l;
+                if (o2 < lo || o2 >= lo + span) continue;
+                const uint32_t d = o2 - 1;
+                const unsigned sl = rc_dslot(d);
+                unsigned cst = rc_ptree(m->slot[3], 6, sl);
+                if (sl >= 4) {
+                    const unsigned fb = (sl >> 1) - 1;
+                    const uint32_t base = (2u | (sl & 1)) << fb, rr = d - base;
+                    if (sl < 14) cst += rc_prtree(m->spec + base - sl - 1, (int)fb, rr);
+                    else cst += 16 * (fb - 4) + rc_prtree(m->align, 4, rr & 15);
+                }
+                sum += cst; cnt++;
+            }
+            sp->of[b * 8 + l] = fnew + (cnt ? (unsigned)(sum / cnt) : 16u * (unsigned)(b + 4));
+        }
+}
+/* window hook: the windows that ended before pos get the model as it stands */
+static void rc_win_hook(rc_cost_t* c, const rc_model_t* m, size_t pos)
+{
+    rc_winctx_t* const w = (rc_winctx_t*)c->user;
+    const uint64_t fn = c->flag_new - w->fn0, fr = c->flag_rep - w->fr0;
+    const size_t nn = c->n_new - w->nn0, nr = c->n_rep - w->nr0;
+    const unsigned fnew = nn ? (unsigned)(fn / nn) : (c->n_new ? (unsigned)(c->flag_new / c->n_new) : 32);
+    const unsigned frep = nr ? (unsigned)(fr / nr) : (c->n_rep ? (unsigned)(c->flag_rep / c->n_rep) : 48);
+    const size_t upto = (pos >> w->wl) < w->nw ? (pos >> w->wl) : w->nw;   /* windows [done, upto) are finished */
+    if (upto > w->done) {
+        rc_tables(m, w->pr, fnew, frep, &w->tab[w->done]);
+        for (size_t k = w->done + 1; k < upto; k++) memcpy(&w->tab[k], &w->tab[w->done], sizeof(LZ6HC_seqPrice));
+        for (size_t k = w->done; k < upto; k++) { w->tab[k].litpre = NULL; w->tab[k].litbase = NULL; w->tab[k].tab = NULL; w->tab[k].tablog = 0; }
+        w->done = upto;
+        w->fn0 = c->flag_new; w->fr0 = c->flag_rep; w->nn0 = c->n_new; w->nr0 = c->n_rep;
+    }
+    c->wnext = (w->done + 1) << w->wl;
+}
+
+/* parser prices from a walk over the previous parse: the literals by position (litpre), the rest from the model at
+ * the end of the block, or per window of 2^wl bytes into tab (n >> wl) + 1 entries) when tab is given */
+static int rc_price_build(const seq_collector_t* sc, const uint8_t* src, size_t n, rc_props_t pr, LZ6HC_seqPrice* sp, unsigned* litpre)
+{
+    rc_model_t* const m = rc_model_alloc();
+    if (!m) return 0;
+    rc_cost_t c;
+    memset(&c, 0, sizeof(c));
+    c.litpre = litpre;
+    rc_winctx_t w;
+    memset(&w, 0, sizeof(w));
+    LZ6HC_seqPrice* const tab = (LZ6HC_seqPrice*)sp->tab;
+    if (tab) {
+        w.pr = pr; w.tab = tab; w.wl = sp->tablog; w.nw = (n >> sp->tablog) + 1;
+        c.win = rc_win_hook; c.user = &w; c.wnext = (size_t)1 << w.wl;
+    }
+    if (rc_walk(sc, src, n, pr, m, NULL, &c)) { free(m); return 0; }
+    sp->lit = n ? (unsigned)(litpre[n] / n) : 128;
+    if (sp->lit < 8) sp->lit = 8;
+    rc_tables(m, pr, c.n_new ? (unsigned)(c.flag_new / c.n_new) : 32, c.n_rep ? (unsigned)(c.flag_rep / c.n_rep) : 48, sp);
+    free(m);
+    return 1;
+}
+
+/* the parser's prices from a parse: symbol statistics; for levels 14-15 (litpre given) literal prices by position
+ * as well, and with rcprice everything from the adaptive model (per window when tab is given) */
+#define RC_PRICE_WIN 17
+static void seq_prices(const seq_collector_t* sc, const uint8_t* src, size_t n, LZ6HC_seqPrice* sp, unsigned* litpre,
+                       int rcprice, rc_props_t rcp, LZ6HC_seqPrice* tab, int wl, int rc, seq_stats_t* stout)
+{
+    build_seq_price(sc, src, sp, stout);
+    sp->litpre = NULL;
+    sp->tab = NULL;
+    if (!litpre) return;
+    if (rcprice) {
+        if (tab && wl > 0) { sp->tab = tab; sp->tablog = (unsigned)wl; }
+        if (rc_price_build(sc, src, n, rcp, sp, litpre)) sp->litpre = litpre;
+        else { build_seq_price(sc, src, sp, stout); sp->tab = NULL; }
+    } else {
+        if (build_lit_price(sc, src, n, litpre)) sp->litpre = litpre;
+    }
+    if (rc) sp->rep1 = sp->rep2 = sp->rep0;   /* levels 14-15: every rep hit at the rep0 price, as before */
 }
 
 /* ================= ENCODER ================= */
@@ -558,6 +1636,34 @@ static inline unsigned tans_highbit(uint32_t v) { return 31u - (unsigned)__built
 /* counts[0..maxSym] (total > 0) -> norm summing to 2^log, every present
  * symbol >= 1: floor share, then the rounding residue goes to (or comes
  * from) the most frequent symbols */
+static int tans_normalize(const unsigned* counts, int maxSym, int log, uint16_t* norm);
+/* the quick normalisation (rounded share, the residue on the most frequent symbol): the epoch search prices its
+ * candidate tables with it, the tables written use the exact one below */
+static int tans_normalize_fast(const unsigned* counts, int maxSym, int log, uint16_t* norm)
+{
+    const unsigned M = 1u << log;
+    uint64_t total = 0;
+    int present = 0, big = -1;
+    for (int s = 0; s <= maxSym; s++) {
+        total += counts[s]; present += counts[s] > 0;
+        if (counts[s] && (big < 0 || counts[s] > counts[big])) big = s;
+    }
+    if (total == 0 || (unsigned)present > M) return 0;
+    int sum = 0;
+    for (int s = 0; s <= maxSym; s++) {
+        if (!counts[s]) { norm[s] = 0; continue; }
+        unsigned n = (unsigned)(((uint64_t)counts[s] * M * 2 + total) / (2 * total));
+        if (n == 0) n = 1;
+        norm[s] = (uint16_t)n;
+        sum += (int)n;
+    }
+    if (sum != (int)M) {
+        if ((int)norm[big] + (int)M - sum >= 1) { norm[big] = (uint16_t)((int)norm[big] + (int)M - sum); return 1; }
+        return tans_normalize(counts, maxSym, log, norm);
+    }
+    return 1;
+}
+
 static int tans_normalize(const unsigned* counts, int maxSym, int log, uint16_t* norm)
 {
     const unsigned M = 1u << log;
@@ -568,21 +1674,33 @@ static int tans_normalize(const unsigned* counts, int maxSym, int log, uint16_t*
     int sum = 0;
     for (int s = 0; s <= maxSym; s++) {
         if (!counts[s]) { norm[s] = 0; continue; }
-        unsigned n = (unsigned)(((uint64_t)counts[s] * M) / total);
+        /* rounded share (at least 1) */
+        unsigned n = (unsigned)(((uint64_t)counts[s] * M * 2 + total) / (2 * total));
         if (n == 0) n = 1;
         norm[s] = (uint16_t)n;
         sum += (int)n;
     }
+    /* then the residue one unit at a time where it costs least: the code size sum c*(log - log2 n) is convex
+     * in each n, so the greedy step reaches the optimum (integer log2, no FP) */
     while (sum != (int)M) {
-        /* adjust the symbol where one unit costs least: the largest */
         int best = -1;
-        for (int s = 0; s <= maxSym; s++) {
-            if (!norm[s] || (sum > (int)M && norm[s] <= 1)) continue;
-            if (best < 0 || counts[s] > counts[best]) best = s;
+        ebits_t bv = 0;
+        if (sum < (int)M) {
+            for (int s = 0; s <= maxSym; s++) {
+                if (!norm[s]) continue;
+                const ebits_t g = (ebits_t)counts[s] * (elog2((uint64_t)norm[s] + 1) - elog2(norm[s]));
+                if (best < 0 || g > bv) { best = s; bv = g; }
+            }
+            norm[best]++; sum++;
+        } else {
+            for (int s = 0; s <= maxSym; s++) {
+                if (norm[s] <= 1) continue;
+                const ebits_t l = (ebits_t)counts[s] * (elog2(norm[s]) - elog2((uint64_t)norm[s] - 1));
+                if (best < 0 || l < bv) { best = s; bv = l; }
+            }
+            if (best < 0) return 0;
+            norm[best]--; sum--;
         }
-        if (best < 0) return 0;
-        if (sum < (int)M) { int d = (int)M - sum; norm[best] = (uint16_t)(norm[best] + d); sum += d; }
-        else { norm[best]--; sum--; }
     }
     return 1;
 }
@@ -720,7 +1838,8 @@ static void hbw_gamma(hbw_t* w, unsigned v) {
     hbw_put(w, 0, nb);          /* nb zeros, then the nb + 1 bits of v from its top */
     for (int i = (int)nb; i >= 0; i--) hbw_put(w, (v >> i) & 1u, 1);
 }
-static unsigned header2_bits(const uint16_t* norm, int maxSym, unsigned k) {
+/* the header's size in bits with Rice parameter k (the reference for header2_best_k's one-pass sums; not called) */
+static __attribute__((unused)) unsigned header2_bits(const uint16_t* norm, int maxSym, unsigned k) {
     unsigned bits = 16;
     for (int s = 0; s < maxSym; s++) {
         bits += rice_len(norm[s], k);
@@ -732,16 +1851,30 @@ static unsigned header2_bits(const uint16_t* norm, int maxSym, unsigned k) {
     }
     return bits;
 }
-/* the Rice parameter is tried around log2 of the mean nonzero count (the cost is convex in k) */
+/* the Rice parameter is tried around log2 of the mean nonzero count (the cost is convex in k). One pass: header2_bits(k)
+ * = 16 + (gamma bits of the zero runs) + entries * (1 + k) + sum(norm >> k) over the coded entries (a zero run is one
+ * entry of value 0), so the three candidate k cost one walk instead of three; the result is the same as header2_bits. */
 static unsigned header2_best_k(const uint16_t* norm, int maxSym, unsigned* bits_out)
 {
     unsigned sum = 0, nz = 0;
     for (int s = 0; s < maxSym; s++) if (norm[s]) { sum += norm[s]; nz++; }
     unsigned k0 = 0;
     if (nz && sum / nz > 1) k0 = 31u - (unsigned)__builtin_clz(sum / nz);
+    const unsigned klo = k0 ? k0 - 1 : 0;
+    unsigned g = 0, ent = 0, sh[3] = { 0, 0, 0 };
+    for (int s = 0; s < maxSym; s++) {
+        ent++;
+        if (!norm[s]) {
+            int run = 0;
+            while (s + 1 < maxSym && norm[s + 1] == 0) { s++; run++; }
+            g += gamma_len((unsigned)run + 1);
+        } else {
+            sh[0] += (unsigned)norm[s] >> klo; sh[1] += (unsigned)norm[s] >> (klo + 1); sh[2] += (unsigned)norm[s] >> (klo + 2);
+        }
+    }
     unsigned k = 0, best = ~0u;
-    for (unsigned kk = k0 ? k0 - 1 : 0; kk <= k0 + 1 && kk <= 11; kk++) {
-        const unsigned b = header2_bits(norm, maxSym, kk);
+    for (unsigned kk = klo; kk <= k0 + 1 && kk <= 11; kk++) {
+        const unsigned b = 16 + g + ent * (1 + kk) + sh[kk - klo];
         if (b < best) { best = b; k = kk; }
     }
     *bits_out = best;
@@ -1408,28 +2541,6 @@ typedef struct { uint16_t norm[3][TANS_MAX_SYMS]; uint8_t ms[3], lg[3], rep; int
  * with doubles they depended on the FPU's precision, and a 32-bit x87 build on Windows (whose new
  * threads start at 53-bit precision, the main thread at 64) cut differently with -T than without.
  * log2 is a table of log2(1 + i/4096) in 1/65536 built with integer squaring only. */
-typedef int64_t ebits_t;
-#define EB(b) ((ebits_t)(b) * 65536)
-static uint16_t elog2_frac[4096];
-static void elog2_init(void)
-{
-    for (unsigned i = 0; i < 4096; i++) {
-        uint64_t y = (uint64_t)(4096 + i) << 18;   /* 1 + i/4096 in 2^30 fixed point */
-        unsigned frac = 0;
-        for (int b = 15; b >= 0; b--) {
-            y = (y * y) >> 30;
-            if (y >= ((uint64_t)2 << 30)) { y >>= 1; frac |= 1u << b; }
-        }
-        elog2_frac[i] = (uint16_t)frac;
-    }
-}
-/* log2(x) in 1/65536, x >= 1 (exact for x < 8192) */
-static inline ebits_t elog2(uint64_t x)
-{
-    const unsigned e = 63u - (unsigned)__builtin_clzll(x);
-    const unsigned i = (unsigned)(e >= 12 ? x >> (e - 12) : x << (12 - e)) & 4095u;
-    return (ebits_t)e * 65536 + elog2_frac[i];
-}
 
 /* bits of one table for these counts: its header plus the symbols at the normalised probabilities */
 static ebits_t epoch_table_bits(const unsigned* cnt, int alphaMax, int lg)
@@ -1438,7 +2549,7 @@ static ebits_t epoch_table_bits(const unsigned* cnt, int alphaMax, int lg)
     for (int v = alphaMax; v >= 0; v--) if (cnt[v]) { ms = v; break; }
     if (ms < 0) return 0;
     uint16_t norm[TANS_MAX_SYMS];
-    if (!tans_normalize(cnt, ms, lg, norm)) return EB(1) << 40;
+    if (!tans_normalize_fast(cnt, ms, lg, norm)) return EB(1) << 40;
     ebits_t bits = EB(8 * (int64_t)tans_header2_size(norm, ms));
     for (int s = 0; s <= ms; s++)
         if (cnt[s]) bits += (ebits_t)cnt[s] * (EB(lg) - elog2(norm[s]));
@@ -1489,47 +2600,135 @@ static ebits_t lit_epoch_cost(const epoch_pf_t* pf, int ca, int cb)
     const uint32_t* const hb = pf->cum + (size_t)cb * 256;
     const uint32_t* const ha = pf->cum + (size_t)ca * 256;
     uint64_t n = 0;
-    ebits_t bits = EB(64 + LIT_EPOCH_PEN);
-    for (int s = 0; s < 256; s++) n += hb[s] - ha[s];
-    if (!n) return bits;
-    const ebits_t ln = elog2(n);
+    unsigned present = 0;
+    ebits_t sc = 0;
     for (int s = 0; s < 256; s++) {
         const uint32_t c = hb[s] - ha[s];
-        if (c) bits += (ebits_t)c * (ln - elog2(c)) + EB(LIT_HDR_BITS);   /* the table: ~3 bits per present symbol */
+        if (c) { n += c; present++; sc += (ebits_t)c * elog2(c); }
     }
-    return bits;
+    ebits_t bits = EB(64 + LIT_EPOCH_PEN);
+    if (!n) return bits;
+    /* sum c (log n - log c) and the table: ~LIT_HDR_BITS bits per present symbol */
+    return bits + (ebits_t)n * elog2(n) - sc + (ebits_t)present * EB(LIT_HDR_BITS);
 }
 
 typedef ebits_t (*epoch_cost_fn)(const epoch_pf_t*, int, int);
 
 /* recursive split of chunks [ca, cb) at the best quarter point while it pays; appends the cut chunk
  * indexes in increasing order */
-static void epoch_split(const epoch_pf_t* pf, epoch_cost_fn cost, int ca, int cb, ebits_t whole, int minc,
-                        int* cuts, int* ncut, int maxcut, int depth)
-{
-    if (cb - ca < 2 * minc || *ncut >= maxcut || depth > 24) return;
-    int best_m = -1;
-    ebits_t best = whole, bl = 0, br = 0;
 #ifndef EPOCH_Q0
 #define EPOCH_Q0 1
 #endif
-    for (int q = EPOCH_Q0; q <= 4 - EPOCH_Q0; q++) {
-        const int m = ca + (int)((int64_t)(cb - ca) * q / 4);
+#ifndef EPOCH_QN
+#define EPOCH_QN 8
+#endif
+#ifndef LIT_EPOCH_QN
+#define LIT_EPOCH_QN 8
+#endif
+/* the best split of chunks [ca, cb) at one of the qn-1 fixed fractions, if it costs less than `whole` */
+static int epoch_best_split(const epoch_pf_t* pf, epoch_cost_fn cost, int ca, int cb, ebits_t whole, int minc, int qn,
+                            int* mo, ebits_t* lo, ebits_t* ro)
+{
+    if (cb - ca < 2 * minc) return 0;
+    int best_m = -1;
+    ebits_t best = whole, bl = 0, br = 0;
+    for (int q = EPOCH_Q0; q <= qn - EPOCH_Q0; q++) {
+        const int m = ca + (int)((int64_t)(cb - ca) * q / qn);
         if (m - ca < minc || cb - m < minc) continue;
         const ebits_t l = cost(pf, ca, m), r = cost(pf, m, cb);
         if (l + r < best) { best = l + r; best_m = m; bl = l; br = r; }
     }
-    if (best_m < 0) return;
-    epoch_split(pf, cost, ca, best_m, bl, minc, cuts, ncut, maxcut, depth + 1);
-    if (*ncut < maxcut) cuts[(*ncut)++] = best_m;
-    epoch_split(pf, cost, best_m, cb, br, minc, cuts, ncut, maxcut, depth + 1);
+    if (best_m < 0) return 0;
+    *mo = best_m; *lo = bl; *ro = br;
+    return 1;
 }
 
+/* recursive split of chunks [ca, cb) at the best fraction while it pays (down to depth 24); cuts (chunk indexes) in
+ * increasing order. 2.2: best first: the split that saves most is taken first, so when the cap (maxcut) runs out it has
+ * gone to the best splits of the whole block. Depth first (until 2.1) spent all of it at the start of a big block (a
+ * 256 MB block: every cut in its first part, the rest one epoch). Below the cap the cuts are the same either way. */
+typedef struct { int a, b, m, depth; ebits_t l, r, gain; } epoch_cand_t;
+static void epoch_split(const epoch_pf_t* pf, epoch_cost_fn cost, int ca, int cb, ebits_t whole, int minc,
+                        int* cuts, int* ncut, int maxcut, int depth, int qn)
+{
+    epoch_cand_t* const cd = (epoch_cand_t*)malloc((size_t)(maxcut + 2) * sizeof(epoch_cand_t));
+    if (!cd) return;
+    int nc = 0;
+    epoch_cand_t c;
+    if (depth <= 24 && epoch_best_split(pf, cost, ca, cb, whole, minc, qn, &c.m, &c.l, &c.r)) {
+        c.a = ca; c.b = cb; c.depth = depth; c.gain = whole - (c.l + c.r); cd[nc++] = c;
+    }
+    while (nc > 0 && *ncut < maxcut) {
+        int bi = 0;   /* the largest saving; on a tie the earliest segment */
+        for (int i = 1; i < nc; i++)
+            if (cd[i].gain > cd[bi].gain || (cd[i].gain == cd[bi].gain && cd[i].a < cd[bi].a)) bi = i;
+        const epoch_cand_t t = cd[bi];
+        cd[bi] = cd[--nc];
+        cuts[(*ncut)++] = t.m;
+        if (t.depth + 1 <= 24) {
+            if (epoch_best_split(pf, cost, t.a, t.m, t.l, minc, qn, &c.m, &c.l, &c.r)) {
+                c.a = t.a; c.b = t.m; c.depth = t.depth + 1; c.gain = t.l - (c.l + c.r); cd[nc++] = c;
+            }
+            if (epoch_best_split(pf, cost, t.m, t.b, t.r, minc, qn, &c.m, &c.l, &c.r)) {
+                c.a = t.m; c.b = t.b; c.depth = t.depth + 1; c.gain = t.r - (c.l + c.r); cd[nc++] = c;
+            }
+        }
+    }
+    free(cd);
+    for (int i = 1; i < *ncut; i++) {   /* increasing order (insertion sort: at most maxcut entries) */
+        const int v = cuts[i];
+        int j = i - 1;
+        while (j >= 0 && cuts[j] > v) { cuts[j + 1] = cuts[j]; j--; }
+        cuts[j + 1] = v;
+    }
+}
+
+/* (level 1, row 3, skips it: 1% of its time for 0.06% of its size, and that level had no time left after its search depth) */
+/* boundary refinement: each cut moves (one chunk at a time, up to EPOCH_RR chunks each way) to where its two epochs
+ * cost least, or goes away when one epoch costs less than the two; the recursive split only sees fixed fractions */
+#ifndef EPOCH_RR
+#define EPOCH_RR 16
+#endif
+static int epoch_refine(const epoch_pf_t* pf, epoch_cost_fn cost, int nck, int minc, int* cuts, int ncut)
+{
+    for (int pass = 0; pass < 2 && EPOCH_RR > 0; pass++) {
+        int moved = 0;
+        for (int k = 0; k < ncut; k++) {
+            const int a = k ? cuts[k - 1] : 0, b = k + 1 < ncut ? cuts[k + 1] : nck;
+            const int c0 = cuts[k];
+            ebits_t best = cost(pf, a, c0) + cost(pf, c0, b);
+            int bm = c0;
+            const ebits_t one = cost(pf, a, b);
+            for (int st = EPOCH_RR / 2; st >= 1; st >>= 1) {   /* steps 8, 4, 2, 1 around the best so far */
+                const int ctr = bm;
+                for (int sg = -1; sg <= 1; sg += 2) {
+                    const int m = ctr + sg * st;
+                    if (m - a < minc || b - m < minc) continue;
+                    const ebits_t c = cost(pf, a, m) + cost(pf, m, b);
+                    if (c < best) { best = c; bm = m; }
+                }
+            }
+            if (one <= best) {   /* drop the cut */
+                for (int j = k; j + 1 < ncut; j++) cuts[j] = cuts[j + 1];
+                ncut--; k--; moved = 1;
+                continue;
+            }
+            if (bm != c0) { cuts[k] = bm; moved = 1; }
+        }
+        if (!moved) break;
+    }
+    return ncut;
+}
+
+#ifndef EPOCH_G
 #define EPOCH_G 256        /* sequences per chunk */
-#define LIT_EPOCH_G 1024   /* literals per chunk */
+#endif
+#ifndef LIT_EPOCH_G
+#define LIT_EPOCH_G 512    /* literals per chunk */
+#endif
 
 /* cuts (sequence indexes) of a block's sequences; 0 cuts on any failure */
-static int seq_epoch_cuts(unsigned* const syms[3], const int lgs[3], int n, int* cuts)
+static int seq_epoch_cuts(unsigned* const syms[3], const int lgs[3], int n, int* cuts, int refine)
 {
     epoch_pf_t pf;
     const int W = LL_CODES + ML_CODES + 1 + OF_CODES + 3;
@@ -1547,7 +2746,8 @@ static int seq_epoch_cuts(unsigned* const syms[3], const int lgs[3], int n, int*
     }
     int ncut = 0;
     const int minc = (EPOCH_MIN_SEQ + EPOCH_G - 1) / EPOCH_G;
-    epoch_split(&pf, seq_epoch_cost, 0, pf.nck, seq_epoch_cost(&pf, 0, pf.nck), minc, cuts, &ncut, EPOCH_MAX - 1, 0);
+    epoch_split(&pf, seq_epoch_cost, 0, pf.nck, seq_epoch_cost(&pf, 0, pf.nck), minc, cuts, &ncut, EPOCH_MAX - 1, 0, EPOCH_QN);
+    if (refine) ncut = epoch_refine(&pf, seq_epoch_cost, pf.nck, minc, cuts, ncut);
     for (int k = 0; k < ncut; k++) cuts[k] *= EPOCH_G;
     free(pf.cum);
     return ncut;
@@ -1560,6 +2760,9 @@ static int seq_epoch_cuts(unsigned* const syms[3], const int lgs[3], int n, int*
 typedef struct {
     unsigned blocks;
     unsigned lits;
+    int rc;          /* adaptive blocks (LZ6SEQ_BLOCK_RC): 1 = level 14, 2 = level 15 (codes with both prices below and
+                      * keeps the smaller), 3 = one of those two: more refinement passes */
+    int rcprice;     /* adaptive blocks: 0 = literal prices by window + symbol statistics, 1 = prices from the adaptive model */
 } seq_opt_t;
 #define SEQ_LIT_OK(o, mode) (((o)->lits >> (mode)) & 1u)
 
@@ -1878,7 +3081,7 @@ static size_t lit_section_encode(const uint8_t* lits, int lit_count, int level, 
  * Cuts from a recursive split on the order-0 size with an estimated table header. */
 #define LIT_EPOCHS 8
 #ifndef LIT_EPOCH_MIN
-#define LIT_EPOCH_MIN 16384
+#define LIT_EPOCH_MIN 4096
 #endif
 #define LIT_EPOCH_MAX 256
 /* LITSEC_ERR when there is no cut worth trying (the caller keeps its single section) */
@@ -1889,17 +3092,22 @@ static size_t lit_epochs_encode(const uint8_t* lits, int lit_count, int level, i
     int cuts[LIT_EPOCH_MAX];
     int ncut = 0;
     epoch_pf_t pf;
-    if (!epoch_pf_init(&pf, lit_count, LIT_EPOCH_G, 256)) return LITSEC_ERR;
+    /* chunks of LIT_EPOCH_G literals, larger on blocks of more than 2^27 literals so that the prefix histograms stay
+     * within 2^18 chunks (256 MB, as v2.1.0 at its largest) */
+    int G = LIT_EPOCH_G;
+    while ((lit_count + G - 1) / G > (1 << 18)) G *= 2;
+    if (!epoch_pf_init(&pf, lit_count, G, 256)) return LITSEC_ERR;
     for (int c = 0; c < pf.nck; c++) {
         uint32_t* const h = pf.cum + (size_t)(c + 1) * 256;
-        const int e = (c + 1) * LIT_EPOCH_G < lit_count ? (c + 1) * LIT_EPOCH_G : lit_count;
-        for (int i = c * LIT_EPOCH_G; i < e; i++) h[lits[i]]++;
+        const int e = (int64_t)(c + 1) * G < lit_count ? (c + 1) * G : lit_count;
+        for (int i = c * G; i < e; i++) h[lits[i]]++;
         epoch_pf_close_chunk(&pf, c);
     }
-    const int minc = (LIT_EPOCH_MIN + LIT_EPOCH_G - 1) / LIT_EPOCH_G;
-    epoch_split(&pf, lit_epoch_cost, 0, pf.nck, lit_epoch_cost(&pf, 0, pf.nck), minc, cuts, &ncut, LIT_EPOCH_MAX - 1, 0);
+    const int minc = (LIT_EPOCH_MIN + G - 1) / G;
+    epoch_split(&pf, lit_epoch_cost, 0, pf.nck, lit_epoch_cost(&pf, 0, pf.nck), minc, cuts, &ncut, LIT_EPOCH_MAX - 1, 0, LIT_EPOCH_QN);
+    if (level != 3) ncut = epoch_refine(&pf, lit_epoch_cost, pf.nck, minc, cuts, ncut);   /* level 1 (row 3): no refinement, see EPOCH_RR */
     free(pf.cum);
-    for (int k = 0; k < ncut; k++) cuts[k] *= LIT_EPOCH_G;
+    for (int k = 0; k < ncut; k++) cuts[k] *= G;
     if (ncut == 0 || cap < 32) return LITSEC_ERR;
     /* the sections go after a reserved head, which is filled in once their size is known */
     uint8_t* const body = out + 16;
@@ -1946,6 +3154,45 @@ static size_t compress_normal_x(const char* src, size_t srcSize,
     int rc = 0;
     if (LZ6HC_seqLevelIsOptimal(level) && !getenv("LZ6_NO_SEQPRICE"))
         sp = (LZ6HC_seqPrice*)malloc(sizeof(LZ6HC_seqPrice));
+    /* levels 14-15: literal prices by position (litpre), and with rcprice the rest from the adaptive model too, per
+     * window of 2^RC_PRICE_WIN bytes (sptab) */
+    unsigned* litpre = NULL;
+    LZ6HC_seqPrice* sptab = NULL;
+    rc_props_t rcp = { 3, 0, 2 };
+    int rcprice = opt->rcprice;
+    int rcwin = RC_PRICE_WIN;
+    int rcpick = 2;   /* level 15: 1 = props picked on the pre-parse (they price the parse), 2 = on the parse coded */
+#ifdef LZ6_SEQ_TUNING
+    if (getenv("LZ6_RC_PICK")) rcpick = atoi(getenv("LZ6_RC_PICK"));
+    if (getenv("LZ6_RC_LC")) rcp.lc = atoi(getenv("LZ6_RC_LC"));
+    if (getenv("LZ6_RC_PB")) rcp.pb = atoi(getenv("LZ6_RC_PB"));
+    if (getenv("LZ6_RC_LP")) rcp.lp = atoi(getenv("LZ6_RC_LP"));
+    if (getenv("LZ6_RC_PRICE")) rcprice = atoi(getenv("LZ6_RC_PRICE"));
+    if (getenv("LZ6_RC_WIN")) rcwin = atoi(getenv("LZ6_RC_WIN"));
+#endif
+    if (sp) {
+        sp->litpre = NULL; sp->litbase = (const unsigned char*)src; sp->tab = NULL; sp->tablog = 0;
+        /* literal prices by position at every optimal level (levels 7-13 since 2.1.x: -0.07%, from blocks of up to
+         * LIT_PRE_MAX bytes: 4 bytes of memory per input byte; above, or without the memory, they price every
+         * literal alike, as before) */
+        if (opt->rc || srcSize <= LIT_PRE_MAX) litpre = (unsigned*)malloc((srcSize + 1) * sizeof(unsigned));
+#ifdef LZ6_SEQ_TUNING
+        if (litpre && !opt->rc && getenv("LZ6_NO_LITPRE")) { free(litpre); litpre = NULL; }
+#endif
+        if (!litpre) { if (opt->rc) { free(sp); sp = NULL; } }
+        else if (opt->rc && rcprice && rcwin > 0) {
+            sptab = (LZ6HC_seqPrice*)malloc(((srcSize >> rcwin) + 1) * sizeof(LZ6HC_seqPrice));
+            if (!sptab) rcwin = 0;
+        }
+    }
+    /* levels 7-13: the prices adapt to the parse being made (seq_adapt_t) */
+    seq_adapt_t ad;
+    seq_stats_t adst;
+    memset(&ad, 0, sizeof(ad));
+    int use_ad = !opt->rc;
+#ifdef LZ6_SEQ_TUNING
+    if (getenv("LZ6_NO_ADAPT")) use_ad = 0;
+#endif
     if (sp) {
         /* the pre-parse has its own parameter row; LZ6_SEQPRICE_PRE=L uses
          * level L instead (experiments), 0 disables it */
@@ -1963,8 +3210,10 @@ static size_t compress_normal_x(const char* src, size_t srcSize,
                 free(hp);
             }
         }
-        if (ok) build_seq_price(&sc, (const uint8_t*)src, sp);
+        if (ok && opt->rc >= 2 && rcpick & 1) rcp = rc_pick_props(&sc, (const uint8_t*)src, srcSize, rcp);
+        if (ok) seq_prices(&sc, (const uint8_t*)src, srcSize, sp, litpre, rcprice, rcp, sptab, rcwin, opt->rc, &adst);
         else { free(sp); sp = NULL; }
+        if (ok && use_ad) adapt_init(&ad, &sc, &adst, sp);
         sc.n = 0;
         sc.lit_sum = 0;
     }
@@ -1998,10 +3247,17 @@ static size_t compress_normal_x(const char* src, size_t srcSize,
         }
     }
     void* hc = malloc(state_sz);
-    if (!hc) { free(sp); free(sc.lits); free(sc.lit_lens); free(sc.match_lens); free(sc.offsets); return 0; }
+    if (!hc) { free(sp); free(litpre); free(sptab); free(sc.lits); free(sc.lit_lens); free(sc.match_lens); free(sc.offsets); return 0; }
     memset(hc, 0, state_sz);
-    if (!LZ6_alloc_mem_HC_seq((LZ6HC_Data_Structure*)hc, level, srcSize)) {
-        free(hc); free(sp); free(sc.lits); free(sc.lit_lens); free(sc.match_lens); free(sc.offsets);
+    int prow = level;   /* levels 14-15: their parse rows */
+    if (opt->rc) {
+        prow = LZ6HC_SEQ_RC_ROW + (opt->rc == 3 && rcprice ? 1 : 0);
+#ifdef LZ6_SEQ_TUNING
+        if (getenv(rcprice ? "LZ6_RC_ROW1" : "LZ6_RC_ROW0")) prow = atoi(getenv(rcprice ? "LZ6_RC_ROW1" : "LZ6_RC_ROW0"));
+#endif
+    }
+    if (!LZ6_alloc_mem_HC_seq((LZ6HC_Data_Structure*)hc, prow, srcSize)) {
+        free(hc); free(sp); free(litpre); free(sptab); free(sc.lits); free(sc.lit_lens); free(sc.match_lens); free(sc.offsets);
         return 0;   /* alloc returns 1 on success */
     }
     /* The alloc leaves the hash/chain tables uninitialized (LZ6HC_init only
@@ -2010,24 +3266,90 @@ static size_t compress_normal_x(const char* src, size_t srcSize,
      * entries make the match finder non-deterministic and can crash. Zero
      * them for a clean one-shot run. */
     LZ6HC_reset_mem((LZ6HC_Data_Structure*)hc);
-    if (sp) LZ6HC_setSeqPrice(hc, sp);
-    rc = LZ6HC_compress_sequences(hc, src, srcSize, collect_seq, &sc);
+    /* refinement re-parses per seq level (see LZ6HC_seqParameters) */
+    static const int seq_refine_passes[LZ6HC_MAX_CLEVEL + 1] =
+        { 0, 0,0,0,0,0, 0,0,0,0,0, 0,0,0,1,2 };   /* 2.0: each row runs the passes of the 1.7.1 row below it */
+    int passes = 0;
+    unsigned fsn = 0, fsuf = 0, ffs = 0;   /* the last parse's search; the parses before it (they only feed prices) may search less */
+    unsigned psn = 0, psuf = 0, pfs = 0;
+    int pfs2 = -1;   /* >= 0: the search (fullSearch) of the passes between the first parse and the last */
     if (sp) {
-        /* refinement re-parses per seq level (see LZ6HC_seqParameters) */
-        static const int seq_refine_passes[LZ6HC_MAX_CLEVEL + 1] =
-            { 0, 0,0,0,0,0, 0,0,0,0,0, 0,0,0,1,2 };   /* 2.0: each row runs the passes of the 1.7.1 row below it */
-        int passes = seq_refine_passes[level < 1 ? 1 : level > LZ6HC_MAX_CLEVEL ? LZ6HC_MAX_CLEVEL : level];
+        passes = seq_refine_passes[level < 1 ? 1 : level > LZ6HC_MAX_CLEVEL ? LZ6HC_MAX_CLEVEL : level];
+        if (opt->rc) passes = opt->rc == 1 ? 2 : 4;
         if (getenv("LZ6_SEQPRICE_PASSES")) passes = atoi(getenv("LZ6_SEQPRICE_PASSES"));
+        LZ6HC_getSeqSearch(hc, &fsn, &fsuf, &ffs);
+        psn = fsn; psuf = fsuf; pfs = ffs;
+        /* levels 12-13 (rows 14-15): the parses before the last one price it and compete with it (keep_ebits).
+         * - level 12 (row 14): its first parse with the plain binary-tree insert (fullSearch 1): the same prices (S -0.004%)
+         *   in 6% less time.
+         * - level 13 (row 15): the first parse with fullSearch 1, the second with fullSearch 0 (level 7's search: no search
+         *   inside a rep0 match, no extra rep candidates), then the row's own search. On record data such as sao the
+         *   fullSearch 0 parse follows the rep0 runs and comes out smaller (sao was 1.3% larger at levels 8-13 than at
+         *   level 7, it is now below level 7 at level 13), and the two cheaper searches take less time than the row's own.
+         *   The fullSearch 0 parse alone at levels 12 and 13 gave sao the same but cost the nibble files 1.2-1.7% (its prices
+         *   mislead the next parse there); as the second parse they are unchanged. */
+        if (!opt->rc && (level == 14 || level == 15)) pfs = 1;
+        if (!opt->rc && level == 15) pfs2 = 0;
+#ifdef LZ6_SEQ_TUNING
+        if (getenv("LZ6_XPASSES")) passes = atoi(getenv("LZ6_XPASSES"));
+        if (getenv("LZ6_PASS_SN")) psn = (unsigned)atoi(getenv("LZ6_PASS_SN"));
+        if (getenv("LZ6_PASS_SUF")) psuf = (unsigned)atoi(getenv("LZ6_PASS_SUF"));
+        if (getenv("LZ6_PASS_FS")) pfs = (unsigned)atoi(getenv("LZ6_PASS_FS"));
+#endif
+        if (passes > 0) LZ6HC_setSeqSearch(hc, psn, psuf, pfs);
+    }
+    if (fast_lits == 2) LZ6HC_noXrep(hc);   /* the row-4 byte-plane lanes: see plane_lane_code */
+    if (sp) LZ6HC_setSeqPrice(hc, sp);
+    rc = sp && use_ad ? LZ6HC_compress_sequences(hc, src, srcSize, collect_seq_adapt, &ad)
+                      : LZ6HC_compress_sequences(hc, src, srcSize, collect_seq, &sc);
+    if (sp) {
+        /* with adaptive prices a re-parse is not always better than the parse it was priced from: the passes keep the
+         * parse of the smallest ideal size (keep_ebits) */
+        const int keep = use_ad && passes > 0;
+        int *kl = NULL, *km = NULL, *ko = NULL;
+        size_t kn = 0, kcap = 0;
+        ebits_t kbits = 0;
         for (int ps = 0; ps < passes && !rc && sc.n > 0; ps++) {
-            build_seq_price(&sc, (const uint8_t*)src, sp);
+            seq_prices(&sc, (const uint8_t*)src, srcSize, sp, litpre, rcprice, rcp, sptab, rcwin, opt->rc, &adst);
+            if (use_ad) adapt_init(&ad, &sc, &adst, sp);
+            if (keep) {
+                const ebits_t b = keep_ebits(&adst, &sc, (const uint8_t*)src, srcSize);
+                if (!kl || b < kbits) {   /* this parse is the best so far: keep its arrays, the re-parse gets new ones */
+                    free(kl); free(km); free(ko);
+                    kl = sc.lit_lens; km = sc.match_lens; ko = sc.offsets; kn = sc.n; kcap = sc.cap; kbits = b;
+                    sc.lit_lens = NULL; sc.match_lens = NULL; sc.offsets = NULL; sc.cap = 0;
+                }
+            }
             sc.n = 0;
             sc.lit_sum = 0;
             LZ6HC_reset_mem((LZ6HC_Data_Structure*)hc);
             LZ6HC_setSeqPrice(hc, sp);
-            rc = LZ6HC_compress_sequences(hc, src, srcSize, collect_seq, &sc);
+            if (ps < passes - 1 && pfs2 >= 0) LZ6HC_setSeqSearch(hc, psn, psuf, (unsigned)pfs2);
+            if (ps == passes - 1) LZ6HC_setSeqSearch(hc, fsn, fsuf, ffs);
+            rc = use_ad ? LZ6HC_compress_sequences(hc, src, srcSize, collect_seq_adapt, &ad)
+                        : LZ6HC_compress_sequences(hc, src, srcSize, collect_seq, &sc);
+        }
+        if (kl) {
+            seq_stats_t st;
+            if (!rc && sc.n > 0) seq_stats(&sc, (const uint8_t*)src, &st);
+            if (rc || sc.n == 0 || keep_ebits(&st, &sc, (const uint8_t*)src, srcSize) >= kbits) {   /* back to the kept parse */
+                free(sc.lit_lens); free(sc.match_lens); free(sc.offsets);
+                sc.lit_lens = kl; sc.match_lens = km; sc.offsets = ko; sc.n = kn; sc.cap = kcap; rc = 0;
+                sc.lit_sum = 0;
+                for (size_t i = 0; i < kn; i++) sc.lit_sum += (size_t)kl[i];
+            } else { free(kl); free(km); free(ko); }
         }
         LZ6HC_setSeqPrice(hc, NULL);
+#ifdef LZ6_SEQ_TUNING
+        if (getenv("LZ6_PRICE_DIAG") && !rc) {
+            LZ6HC_seqPrice* self = (LZ6HC_seqPrice*)malloc(sizeof(LZ6HC_seqPrice));
+            build_seq_price(&sc, (const uint8_t*)src, self, NULL); self->litpre = NULL;
+            price_diag("PRICED", &sc, sp); price_diag("SELF  ", &sc, self); free(self);
+        }
+#endif
         free(sp);
+        free(litpre);
+        free(sptab);
     }
     LZ6_free_mem_HC(hc);   /* free internal hash tables (64MB with max hashLog) */
     free(hc);              /* free the state struct itself */
@@ -2057,6 +3379,16 @@ parsed:;
         }
     }
 #endif
+    /* levels 14-15: the adaptive block; the normal block of the same parse is coded too, and the smaller kept (the
+     * adaptive coder loses to the block's static tables on data such as base64 text) */
+    uint8_t* rcblk = NULL;
+    size_t rclen = 0;
+    if (opt->rc) {
+        const size_t cap = srcSize + (srcSize >> 3) + 1024;
+        rcblk = (uint8_t*)malloc(cap);
+        if (rcblk && opt->rc >= 2 && rcpick & 2) rcp = rc_pick_props(&sc, (const uint8_t*)src, srcSize, rcp);
+        if (rcblk) rclen = rc_encode_block(&sc, (const uint8_t*)src, srcSize, rcp, rcblk, cap);
+    }
     int sc_cnt = (int)sc.n;
 
     /* Phase 2: build the block into a temp buffer (so we can fall back
@@ -2064,7 +3396,7 @@ parsed:;
     size_t blk_cap = srcSize + (srcSize >> 1) + 65536;
     if (blk_cap < 64) blk_cap = 64;
     uint8_t* blk = (uint8_t*)malloc(blk_cap);
-    if (!blk) { free(sc.lits); free(sc.lit_lens); free(sc.match_lens); free(sc.offsets); return 0; }
+    if (!blk) { free(rcblk); free(sc.lits); free(sc.lit_lens); free(sc.match_lens); free(sc.offsets); return 0; }
     uint8_t* p = blk;
     uint8_t* out = (uint8_t*)dst;
     uint8_t* out_end = out + dstCap;
@@ -2092,7 +3424,7 @@ parsed:;
         if (level < 4 && !no_ep) ls = lit_epochs_encode(sc.lits, lit_count, level, fast_lits, opt, p, cap);
         if (ls == LITSEC_ERR) {
             ls = lit_section_encode(sc.lits, lit_count, level, fast_lits, opt, p, cap);
-            if (ls == LITSEC_ERR) { free(blk); free(sc.lits); free(sc.lit_lens); free(sc.match_lens); free(sc.offsets); return 0; }
+            if (ls == LITSEC_ERR) { free(blk); free(rcblk); free(sc.lits); free(sc.lit_lens); free(sc.match_lens); free(sc.offsets); return 0; }
             /* the epochs candidate gets a buffer of its own: coded into what the single section left of blk it
              * did not fit when the literals were most of the block, and was dropped without a word (2.0.0, 2.0.1) */
             if (level >= 4 && !no_ep && lit_count >= 2 * LIT_EPOCH_MIN) {
@@ -2119,7 +3451,7 @@ parsed:;
     tans_ctable* cts = (tans_ctable*)malloc(3 * sizeof(tans_ctable));
     if (!ll_syms || !ml_syms || !of_syms || !cts) {
         free(ll_syms); free(ml_syms); free(of_syms); free(cts);
-        free(sc.lits); free(sc.lit_lens); free(sc.match_lens); free(sc.offsets);
+        free(rcblk); free(sc.lits); free(sc.lit_lens); free(sc.match_lens); free(sc.offsets);
         return 0;
     }
     int rp[3] = {0, 0, 0};
@@ -2176,7 +3508,7 @@ parsed:;
         int cuts[EPOCH_MAX];
         int ncut = 0;
         if (!getenv("LZ6_NO_EPOCHS"))
-            ncut = seq_epoch_cuts(syms, lgs, sc_cnt, cuts);
+            ncut = seq_epoch_cuts(syms, lgs, sc_cnt, cuts, level != 3);
         const int ne = ncut + 1;
         ep = (seq_epoch_t*)malloc((size_t)ne * sizeof(seq_epoch_t));
         if (!ep) goto oom;
@@ -2303,7 +3635,10 @@ parsed:;
                 (size_t)lit_count, lz6_stat_rep[0], lz6_stat_rep[1], lz6_stat_rep[2], lz6_stat_new);
     }
     size_t result = 0;
-    if (blk_len < srcSize && blk_len <= dstCap) {
+    if (rclen && rclen < blk_len && rclen < srcSize + 5 && rclen <= dstCap) {
+        memcpy(out, rcblk, rclen);
+        result = rclen;
+    } else if (blk_len < srcSize && blk_len <= dstCap) {
         /* compressed block fits and helps — copy it */
         memcpy(out, blk, blk_len);
         result = blk_len;
@@ -2319,11 +3654,13 @@ parsed:;
     free(ep);
     free(blk);
     free(cts);
+    free(rcblk);
     free(ll_syms); free(ml_syms); free(of_syms);
     free(sc.lits); free(sc.lit_lens); free(sc.match_lens); free(sc.offsets);
     return result;
 
 oom:
+    free(rcblk);
     free(ep);
     free(blk);
     free(cts);
@@ -2460,8 +3797,10 @@ static void plane_lane_code(const uint8_t* lane, size_t plane_size, unsigned ent
             if (level >= 4) {
                 uint8_t* alt = (uint8_t*)malloc(tmp_cap);
                 if (alt) {
+                    /* fast_lits 2 = 1, and the lane is parsed without the seq levels' extra rep handling (xrep): with
+                     * it, x-ray's lanes came out +0.25% at level 4 and mr's +0.01% at every level */
                     const size_t a4 = compress_normal_ex((const char*)lane, plane_size,
-                                                         (char*)alt, tmp_cap, 4, 1, opt);
+                                                         (char*)alt, tmp_cap, 4, 2, opt);
                     if (a4 > 0 && (csize == 0 || a4 < csize)) {
                         free(payload); payload = alt; csize = a4;
                     } else free(alt);
@@ -2474,6 +3813,18 @@ static void plane_lane_code(const uint8_t* lane, size_t plane_size, unsigned ent
             }
         }
         if (payload) mode = 1;
+    }
+    /* level 15: the lane as an adaptive block with the LZMA-style parse (lz6rcopt.h), when smaller */
+    if (opt->rc == 3 && opt->rcprice == 0 && (opt->blocks & LZ6SEQ_BLOCK_RC) && plane_size >= 64) {
+        const size_t cap = plane_size + (plane_size >> 3) + 1024;
+        uint8_t* const rb = (uint8_t*)malloc(cap);
+        if (rb) {
+            static const rc_props_t pl[3] = { { 3, 0, 2 }, { 4, 0, 0 }, { 2, 0, 0 } };
+            const size_t rs = rc_opt_best(lane, plane_size, pl, 3, 273, 152, rb, cap, RO_PICK_LANE);
+            const size_t cur = payload ? csize : plane_size - 32;
+            if (rs > 0 && rs < cur) { free(payload); payload = rb; csize = rs; mode = 1; }
+            else free(rb);
+        }
     }
     *payload_out = payload; *csize_out = csize; *mode_out = mode;
 }
@@ -2784,6 +4135,26 @@ static int block_is_noise(const uint8_t* src, size_t n)
 static size_t compress_seq_core(const char* src, size_t srcSize,
                                 char* dst, size_t dstCap, int level, const seq_opt_t* opt) {
     if (!src || !dst || dstCap < 64) return 0;
+    if (opt->rc == 2) {   /* level 15: both price models, the smaller block */
+        seq_opt_t a = *opt, b = *opt;
+        a.rc = b.rc = 3;
+        a.rcprice = 0;
+        b.rcprice = 1;
+        size_t ra = compress_seq_core(src, srcSize, dst, dstCap, level, &a);
+        char* const tmp = (char*)malloc(dstCap);
+        const size_t rb = tmp ? compress_seq_core(src, srcSize, tmp, dstCap, level, &b) : 0;
+        if (rb && (ra == 0 || rb < ra)) { memcpy(dst, tmp, rb); ra = rb; }
+        /* and the LZMA-style optimal parse, coded as it is parsed (lz6rcopt.h), with lc 4 pb 0, with lc 3 pb 2 and with the
+         * props picked on the first parse (RO_PICK_MAIN): Silesia -4.9%, AIT -1.2% under level 14 (with the lanes below) */
+        if (tmp) {
+            if (!code_tabs_ready) code_tabs_init();
+            static const rc_props_t pl[2] = { { 4, 0, 0 }, { 3, 0, 2 } };
+            const size_t rcx = rc_opt_best((const uint8_t*)src, srcSize, pl, 2, 273, 152, (uint8_t*)tmp, dstCap, RO_PICK_MAIN);
+            if (rcx && (ra == 0 || rcx < ra)) { memcpy(dst, tmp, rcx); ra = rcx; }
+        }
+        free(tmp);
+        return ra;
+    }
     if (!code_tabs_ready) code_tabs_init();
     if (level < 1) level = 9;
     if (level > 15) level = 15;
@@ -2875,7 +4246,12 @@ static size_t compress_seq_core(const char* src, size_t srcSize,
             }
             const size_t tp = plane_encode(tb, tn, tb + tn, tcap, level, opt, NULL, plane_stride, NULL);
             const size_t tl = compress_normal((const char*)tb, tn, (char*)(tb + tn + tcap), tcap, level, opt);
-            if (tp == 0 || (tl != 0 && tp > tl + tl / 16)) plane_decisive = 0;
+            /* 2.2: the margin is 1/14 at seq levels 1-12 (rows 3-14), 1/16 elsewhere as before. The 2.2 parsers code the
+             * normal side of the sample 1-2% smaller, which moved two UTF-16 texts of the regression set over the old
+             * margin (dk4_u16 at levels 8-11, web8_u16 at level 12): their normal pass takes 10-40x the time of the plane
+             * block for 7-10%. With 1/14 every file of the regression set and of S takes the same path as in v2.1.0. */
+            const size_t tdiv = (level >= 3 && level <= 14) ? 14 : 16;
+            if (tp == 0 || (tl != 0 && tp > tl + tl / tdiv)) plane_decisive = 0;
             free(tb);
         }
     }
@@ -3639,6 +5015,8 @@ static size_t decode_normal_bmi2(const char* src, size_t srcSize, char* dst, siz
 
 static size_t decode_normal(const char* src, size_t srcSize, char* dst, size_t dstCap)
 {
+    if (srcSize >= 6 && (((const uint8_t*)src)[0] & 0x45) == 0x40)   /* adaptive block: bit 6, tested after bits 2 (PRNG) and 0 (stored) */
+        return rc_decode_block((const uint8_t*)src, srcSize, (uint8_t*)dst, dstCap);
 #ifdef LZ6SEQ_DYNAMIC_BMI2
     /* no cached flag: a static would be a data race between threads, and
      * the libgcc check is a load of its own (already initialised) state */
@@ -3669,6 +5047,8 @@ size_t LZ6_compress_seq_opt(const char* src, size_t srcSize,
     seq_opt_t o;
     o.blocks = blockMask & LZ6SEQ_BLOCK_ALL;
     o.lits = litMask & LZ6SEQ_LIT_ALL;
+    o.rc = level >= 14 && (o.blocks & LZ6SEQ_BLOCK_RC) ? (level >= 15 ? 2 : 1) : 0;
+    o.rcprice = 0;
     const seq_opt_t* const opt = &o;
     level = seq_row(level);
     if (!code_tabs_ready) code_tabs_init();   /* the BCJ trial below runs the encoder before compress_seq_core would build them */

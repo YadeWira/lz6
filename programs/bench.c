@@ -67,6 +67,7 @@ static int LZ6_compress_local(const char* src, char* dst, int srcSize, int dstSi
 
 #include "xxhash.h"
 #include "entropy/lz6seq.h"   /* the seq engine: what -1..-13 and --fast compress with */
+#include "lz6hc2.h"           /* hc v2: what --hc compresses with */
 
 
 /**************************************
@@ -141,10 +142,10 @@ struct compressionParameters
 static int chunkSize = DEFAULT_CHUNKSIZE;
 static int nbIterations = NBLOOPS;
 static int BMK_pause = 0;
-static int BMK_classic = 0;   /* --hc: the classic block codecs, not the seq engine */
+static int BMK_classic = 0;   /* 1 = --hc1: the classic block codecs; 2 = --hc: hc v2; 0 = the seq engine */
 
 void BMK_setBlocksize(int bsize) { chunkSize = bsize; }
-void BMK_setClassic(int yes) { BMK_classic = (yes != 0); }
+void BMK_setClassic(int mode) { BMK_classic = (mode == 2) ? 2 : (mode != 0); }
 
 void BMK_setNbIterations(int nbLoops)
 {
@@ -168,6 +169,16 @@ static int BMK_decompressSeq(const char* src, int srcSize, char* dst, int dstSiz
 {
     const size_t r = LZ6_decompress_seq(src, (size_t)srcSize, dst, (size_t)dstSize);
     return r == (size_t)dstSize ? dstSize : -1;
+}
+/* hc v2 (--hc), levels 1-15 (0 = 1, as the command line); one context for the whole run */
+static LZ6_hc2ctx_t* BMK_hc2ctx = NULL;
+static int BMK_compressHC2(const char* src, char* dst, int srcSize, int dstSize, int clevel)
+{
+    return LZ6_compress_hc2(BMK_hc2ctx, src, dst, srcSize, dstSize, clevel < 1 ? 1 : clevel);
+}
+static int BMK_decompressHC2(const char* src, int srcSize, char* dst, int dstSize)
+{
+    return LZ6_decompress_hc2_exact(src, dst, srcSize, dstSize) == dstSize ? dstSize : -1;
 }
 static int BMK_decompressFast(const char* src, int srcSize, char* dst, int dstSize)
 {
@@ -286,6 +297,13 @@ int BMK_benchFiles(const char** fileNamesTable, int nbFiles, int cLevel)
   }
   compP.decompressionFunction = BMK_decompressFast;
   if (useSeq) { compP.compressionFunction = BMK_compressSeq; compP.decompressionFunction = BMK_decompressSeq; }
+  if (BMK_classic == 2)
+  {
+      compP.compressionFunction = BMK_compressHC2; compP.decompressionFunction = BMK_decompressHC2;
+      if (chunkSize > LZ6HC2_MAXBLOCK) chunkSize = LZ6HC2_MAXBLOCK;   /* hc v2 blocks are at most 16 MiB (as in the frame) */
+      if (!BMK_hc2ctx) BMK_hc2ctx = LZ6_createHC2();
+      if (!BMK_hc2ctx) { DISPLAY("\nError: not enough memory!\n"); return 12; }
+  }
 
   /* Loop for each file */
   while (fileIdx<nbFiles)
@@ -455,6 +473,7 @@ int BMK_benchFiles(const char** fileNamesTable, int nbFiles, int cLevel)
 
   if (BMK_pause) { DISPLAY("\npress enter...\n"); (void)getchar(); }
 
+  LZ6_freeHC2(BMK_hc2ctx); BMK_hc2ctx = NULL;
   return 0;
 }
 

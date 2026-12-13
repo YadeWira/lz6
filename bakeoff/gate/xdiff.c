@@ -1,6 +1,7 @@
 /* xdiff N STREAM...: the same mutation sequence as xfuzz2, but prints "iteration return-value FNV-hash-of-output" per mutant instead of
  * relying on a sanitizer. Build against two trees and compare the outputs: a decoder-only change must produce identical lines
- * (same accept/reject decision and same bytes on every mutant). */
+ * (same accept/reject decision and same bytes on every mutant). The last field is 6 when the mutant's flags byte decides on bit 6 (bit 6 set, bits 4, 3, 2, 0 clear: ignored
+ * before v2.2.0, the adaptive block from v2.2.0 on: seqgate.sh lets the new decoder reject those under XDIFF_EXT). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,6 +20,6 @@ int main(int argc,char**argv){ long N=atol(argv[1]); long ok=0;
   uint8_t* d=malloc(isz?isz:1);
   uint8_t* e=malloc(len?len:1); memcpy(e,b,len);   /* exact-size source: ASAN sees reads past the stream end */
   size_t r=LZ6_decompress_seq((const char*)e,len,(char*)d,isz); if(r) ok++;
-  { uint64_t h=1469598103934665603ull; for(size_t q=0;q<r;q++){ h^=d[q]; h*=1099511628211ull; } printf("%ld %zu %016llx\n", it, r, (unsigned long long)h); }
+  { uint64_t h=1469598103934665603ull; for(size_t q=0;q<r;q++){ h^=d[q]; h*=1099511628211ull; } printf("%ld %zu %016llx %d\n", it, r, (unsigned long long)h, len >= 1 && (e[0] & 0x5D) == 0x40 ? 6 : 0); }
   free(e); free(d); free(b); }
  fprintf(stderr, "xdiff: %ld iters, %ld decoded\n",N,ok); return 0; }

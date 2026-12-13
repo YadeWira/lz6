@@ -28,7 +28,7 @@ int BMK_benchFiles(const char** fileNamesTable, int nbFiles, int cLevel);
 
 /* Set Parameters */
 void BMK_setBlocksize(int bsize);
-void BMK_setClassic(int yes);   /* 1 = --hc: benchmark the classic block codecs instead of the seq engine */
+void BMK_setClassic(int mode);  /* 1 = --hc1: the classic block codecs; 2 = --hc: hc v2; 0 = the seq engine (levels 1-15) */
 void BMK_setNbIterations(int nbLoops);
 void BMK_setPause(void);
 

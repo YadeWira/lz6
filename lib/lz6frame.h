@@ -107,10 +107,15 @@ typedef enum {
 /* Per-block compression engine. LZ6F_blockCodec_lz = the classic LZ/HC
  * match coders (magic 0x184D2206); LZ6F_blockCodec_seq = the sequence
  * entropy coder (magic 0x184D2207), one-shot per block, no cross-block
- * state. 0 == default (LZ). */
+ * state; LZ6F_blockCodec_hc2 = hc v2 blocks (lz6hc2.h; block header bit 29,
+ * FLG bit 1; independent blocks of at most 16 MB: a larger blockSizeID is
+ * lowered to LZ6F_max16MB). 0 == default (LZ). The decoder sets it in the
+ * frameInfo it returns: hc2 when FLG bit 1 is set, seq for version 2-3
+ * frames, otherwise lz. */
 typedef enum {
     LZ6F_blockCodec_lz=0,
-    LZ6F_blockCodec_seq=1
+    LZ6F_blockCodec_seq=1,
+    LZ6F_blockCodec_hc2=2
 } LZ6F_blockCodec_t;
 
 #ifndef LZ6F_DISABLE_OBSOLETE_ENUMS
@@ -127,7 +132,7 @@ typedef struct {
   LZ6F_contentChecksum_t contentChecksumFlag;   /* noContentChecksum, contentChecksumEnabled ; 0 == default  */
   LZ6F_frameType_t       frameType;             /* LZ6F_frame, skippableFrame ; 0 == default */
   unsigned long long     contentSize;           /* Size of uncompressed (original) content ; 0 == unknown */
-  LZ6F_blockCodec_t      blockCodec;            /* LZ6F_blockCodec_lz, LZ6F_blockCodec_seq ; 0 == default */
+  LZ6F_blockCodec_t      blockCodec;            /* LZ6F_blockCodec_lz, LZ6F_blockCodec_seq, LZ6F_blockCodec_hc2 ; 0 == default */
   unsigned               reserved[2];           /* must be zero for forward compatibility */
 } LZ6F_frameInfo_t;
 
@@ -245,7 +250,9 @@ size_t LZ6F_flush(LZ6F_compressionContext_t cctx, void* dstBuffer, size_t dstMax
  *
  * Decompression: read the 4-byte block header word yourself (0 = end mark, then
  * the 4-byte content checksum if the frame has one), its payload (size from the
- * word: bit31 = stored, bit30 = seq, bits 29-0 = size), and call
+ * word: bit31 = stored (bits 30-0 = size); else bit29 = hc v2 (bits 28-0 = size,
+ * valid only if the frame's FLG bit 1 is set: the caller checks that);
+ * else bit30 = seq, bits 29-0 = size), and call
  * LZ6F_decompressBlockIndependent() with a dst of at least the frame's block
  * size; it returns the decoded size or an error and is stateless (thread-safe).
  */

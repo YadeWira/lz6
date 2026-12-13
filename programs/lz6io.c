@@ -144,7 +144,7 @@ static int g_streamChecksum = 1;
 static int g_blockIndependence = 1;
 static int g_sparseFileSupport = 1;
 static int g_contentSizeFlag = 0;
-static int g_blockCodec = 0;   /* 0 = LZ/HC frame (magic ...06), 1 = seq frame (magic ...07) */
+static int g_blockCodec = 0;   /* 0 = LZ/HC frame, 1 = seq frame, 2 = hc v2 frame (LZ6F_blockCodec_t) */
 static int g_nbThreads = 1;    /* 1 = single thread; 0 = one per hardware thread */
 
 static const int minBlockSizeID = 1;
@@ -203,7 +203,7 @@ int LZ6IO_setBlockSizeID(int bsid)
     return blockSizeTable[g_blockSizeId-minBlockSizeID];
 }
 
-/* blockCodec : 0 = LZ/HC frame, 1 = seq frame */
+/* blockCodec : 0 = LZ/HC frame, 1 = seq frame, 2 = hc v2 frame (blocks of at most 16 MB) */
 int LZ6IO_setNbThreads(int nbThreads)
 {
     g_nbThreads = nbThreads < 0 ? 1 : nbThreads;
@@ -212,7 +212,7 @@ int LZ6IO_setNbThreads(int nbThreads)
 
 int LZ6IO_setBlockCodec(int codec)
 {
-    g_blockCodec = (codec != 0);
+    g_blockCodec = (codec == 2) ? 2 : (codec != 0);
     return g_blockCodec;
 }
 
@@ -522,6 +522,39 @@ static int LZ6IO_effectiveThreads(unsigned long long fileSize, size_t blockSize)
     return t < 1 ? 1 : t;
 }
 
+/* hc v2 (--hc): memory of one compression context for blocks of blockSize bytes at a level, in bytes. Measured
+ * (allocation per context, 16 MiB blocks): 37-41 MiB at levels 1-7, 69 MiB at 8, 78 MiB at 9-11, 102 MiB at 12,
+ * 174 MiB at 13, 182 MiB at 14-15. That is the stream buffers (about 2.34 x blockSize) plus the level's tables;
+ * levels 13-15 add a match tree sized to the block (8 bytes x the block size rounded up to a power of 2). */
+static unsigned long long LZ6IO_hc2ContextMemory(int level, size_t blockSize)
+{
+    static const unsigned tablesMB[16] = { 1, 1, 1, 1, 1, 1, 2, 4, 32, 40, 40, 40, 64, 8, 16, 16 };
+    unsigned long long m = (unsigned long long)blockSize * 7 / 3 + (64 << 10);
+    if (level < 1) level = 1;
+    if (level > 15) level = 15;
+    m += (unsigned long long)tablesMB[level] << 20;
+    if (level >= 13) { unsigned long long t = 1024; while (t < blockSize && t < ((unsigned long long)1 << 24)) t <<= 1; m += 8 * t; }
+    return m;
+}
+
+/* hc v2 threads: each one holds a context and about two blocks in flight (input and output). Keep all of them under
+ * half the physical memory (a 32-bit process: under 1.5 GB of address space). */
+static int LZ6IO_hc2CapThreads(int t, int level, size_t blockSize)
+{
+    unsigned long long const perThread = LZ6IO_hc2ContextMemory(level, blockSize) + 4 * (unsigned long long)blockSize;
+    unsigned long long budget = mt_physical_memory() / 2;
+    int cap;
+    if (sizeof(void*) <= 4 && (budget == 0 || budget > (3ULL << 29))) budget = 3ULL << 29;
+    if (budget == 0) return t;   /* unknown: as asked */
+    cap = (int)(budget / perThread > 64 ? 64 : budget / perThread);
+    if (cap < 1) cap = 1;
+    if (t > cap) {
+        DISPLAYLEVEL(3, "Note : --hc level %i uses about %u MB per thread: %i threads instead of %i\n", level, (unsigned)(perThread >> 20), cap, t);
+        t = cap;
+    }
+    return t;
+}
+
 /* Where finished blocks go. Single thread: compressUpdate + fwrite, as ever.
  * Multithreaded: independent-block frames only -- blocks are compressed by the
  * workers and written back in input order, so the file is byte-identical. */
@@ -705,11 +738,12 @@ static int LZ6IO_compressFilename_extRess(cRess_t ress, const char* srcFileName,
         sink.dstFile = dstFile; sink.compressedBytes = &compressedfilesize;
         sink.blockSize = blockSize; sink.prefs = &prefs;
         {
-            /* seq blocks are a pure function of their input. The classic HC frame codec is not: its
-             * match finder keeps table contents from the previous block, so which context compresses
+            /* seq and hc v2 blocks are a pure function of their input. The classic HC frame codec is not:
+             * its match finder keeps table contents from the previous block, so which context compresses
              * a block would change the bytes. Those frames are compressed on one thread. */
-            int const nThreads = (g_blockIndependence && g_blockCodec == 1 && g_nbThreads != 1)
-                               ? LZ6IO_effectiveThreads(LZ6IO_GetFileSize(srcFileName), blockSize) : 1;
+            int nThreads = (g_blockIndependence && (g_blockCodec == 1 || g_blockCodec == 2) && g_nbThreads != 1)
+                         ? LZ6IO_effectiveThreads(LZ6IO_GetFileSize(srcFileName), blockSize) : 1;
+            if (g_blockCodec == 2 && nThreads > 1) nThreads = LZ6IO_hc2CapThreads(nThreads, compressionLevel, blockSize);
             if (nThreads > 1 && !LZ6IO_sinkStartThreads(&sink, nThreads, &prefs))
                 DISPLAYLEVEL(2, "Warning : cannot start worker threads, compressing on one thread\n");
         }
@@ -1118,7 +1152,7 @@ static void LZ6IO_dsinkStart(dSink_t* k, FILE* dstFile, int doChecksum, size_t m
 }
 
 /* the header is already consumed (and validated by the frame decoder) */
-static unsigned long long LZ6IO_decompressBlocksMT(dSink_t* k, FILE* srcFile, size_t maxBlockSize, unsigned long long contentSize)
+static unsigned long long LZ6IO_decompressBlocksMT(dSink_t* k, FILE* srcFile, size_t maxBlockSize, unsigned long long contentSize, int hc2Frame)
 {
     for (;;)
     {
@@ -1130,7 +1164,10 @@ static unsigned long long LZ6IO_decompressBlocksMT(dSink_t* k, FILE* srcFile, si
         if (fread(bhb, 1, 4, srcFile) != 4) { LZ6IO_dsinkFlush(k); EXM_THROW(67, "Unfinished stream"); }
         bh = LZ6IO_readLE32(bhb);
         if (bh == 0) break;                                            /* end mark */
-        cSize = (bh & 0x80000000U) ? (bh & 0x7FFFFFFFU) : (bh & 0x3FFFFFFFU);   /* raw : bits 30-0 ; else bit 30 = seq flag */
+        /* raw : bits 30-0 ; hc v2 (bit 29, only in frames with FLG bit 1) : bits 28-0 ; else bit 30 = seq flag, bits 29-0 */
+        if (!(bh & 0x80000000U) && (bh & 0x20000000U) && (!hc2Frame || (bh & 0x40000000U)))
+            { LZ6IO_dsinkFlush(k); EXM_THROW(66, "Decompression error : invalid block header"); }
+        cSize = (bh & 0x80000000U) ? (bh & 0x7FFFFFFFU) : (bh & 0x20000000U) ? (bh & 0x1FFFFFFFU) : (bh & 0x3FFFFFFFU);
         if (cSize == 0 || cSize > maxBlockSize) { LZ6IO_dsinkFlush(k); EXM_THROW(66, "Decompression error : invalid block size"); }
 
         if (!k->pool)   /* one thread: decode straight into the buffer that gets written */
@@ -1214,7 +1251,7 @@ static unsigned long long LZ6IO_decompressLZ6F(dRess_t ress, FILE* srcFile, FILE
             {
                 size_t const maxBlockSize = (size_t)LZ6IO_GetBlockSize_FromBlockId(blockSizeID);
                 LZ6IO_dsinkStart(&sink, dstFile, checksum, maxBlockSize);
-                unsigned long long const decoded = LZ6IO_decompressBlocksMT(&sink, srcFile, maxBlockSize, contentSize);
+                unsigned long long const decoded = LZ6IO_decompressBlocksMT(&sink, srcFile, maxBlockSize, contentSize, (hb[0] >> 1) & 1);
                 LZ6F_resetDecompressionContext(ress.dCtx);   /* the frame never went through it: ready for the next one */
                 return decoded;
             }

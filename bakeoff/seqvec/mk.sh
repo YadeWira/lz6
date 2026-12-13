@@ -9,6 +9,7 @@
 #   SIL  Silesia corpus (dickens, xml, sao, ooffice, mr)
 #   AIT  ait_train (E, G)
 #   AU   mixed inputs (dk4_xr4, rnd64k_aitA, T1_oo)
+# The x_* vectors need liblzma (lzma.h, -llzma); their bytes depend on its version (made with 5.8).
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../.." && pwd)
@@ -24,7 +25,8 @@ mkdir -p "$WORK" "$V"
 for v in v1.7.1 v2.0.0; do
     if [ ! -d "$WORK/lib_$v" ]; then mkdir "$WORK/lib_$v"; git -C "$ROOT" archive $v lib | tar -x -C "$WORK/lib_$v"; fi
 done
-libs() { echo "$1/lz6.c $1/lz6hc.c $1/lz6frame.c $1/xxhash.c $1/entropy/lz6fse.c $1/entropy/lz6huf.c $1/entropy/lz6seq.c"; }
+libs() { echo "$1/lz6.c $1/lz6hc.c $1/lz6frame.c $1/xxhash.c $1/entropy/lz6fse.c $1/entropy/lz6huf.c $1/entropy/lz6seq.c"
+         [ ! -d "$1/hc2" ] || echo "$1/hc2/lz6hc2_dec.c $1/hc2/lz6hc2_enc.c $1/hc2/lz6hc2_fast.c $1/hc2/lz6hc2_dfast.c $1/hc2/lz6hc2_mid.c $1/hc2/lz6hc2_opt.c"; }   # lz6frame.c needs hc2 since v2.2.0
 cc() { local out=$1 lib=$2; shift 2; gcc -O2 -w -I"$lib" -I"$lib/entropy" "$@" $(libs "$lib") -lm -lpthread -o "$WORK/$out"; }
 cc encvec    "$ROOT/lib" "$HERE/encvec.c" &
 cc mkvec     "$ROOT/lib" "$HERE/mkvec.c" &
@@ -32,9 +34,10 @@ cc decchk    "$ROOT/lib" "$HERE/decchk.c" &
 cc decchk200 "$WORK/lib_v2.0.0/lib" "$HERE/decchk.c" &
 cc decchk171 "$WORK/lib_v1.7.1/lib" "$HERE/decchk.c" &
 cc encvec171 "$WORK/lib_v1.7.1/lib" -DSEQVEC_NO_OPT "$HERE/encvec.c" &
+cc lzmavec   "$ROOT/lib" "$HERE/lzmavec.c" -llzma &
 gcc -O2 -Wall -Wextra -o "$WORK/inspect" "$HERE/inspect.c" &
 wait
-for b in encvec mkvec decchk decchk200 decchk171 encvec171 inspect; do [ -x "$WORK/$b" ] || { echo "build of $b failed"; exit 1; }; done
+for b in encvec mkvec decchk decchk200 decchk171 encvec171 lzmavec inspect; do [ -x "$WORK/$b" ] || { echo "build of $b failed"; exit 1; }; done
 
 # ---- vectors ----
 HOW=$WORK/how.tsv
@@ -46,6 +49,11 @@ enc() {
     $RUN "$WORK/encvec" "$2" $3 $4 $5 $6 $7 "$V/$1.seq" "$V/$1.orig"
     printf '%s\tLZ6_compress_seq_opt level %s blockMask %s litMask %s; input %s' "$1" $5 $6 $7 "$(basename "$2")" >> "$HOW"
     case "$2" in *:*) printf ', %s bytes\n' $4 >> "$HOW";; *) printf ' bytes %s..+%s\n' $3 $4 >> "$HOW";; esac
+}
+# liblzma's LZMA1 as adaptive blocks (x_*): name input offset length lc lp pb preset
+lzv() {
+    $RUN "$WORK/lzmavec" "$2" $3 $4 $5 $6 $7 $8 "$V/$1.seq" "$V/$1.orig"
+    printf '%s\tliblzma raw LZMA1 (no end marker) preset %s lc %s lp %s pb %s as an adaptive block; input %s bytes %s..+%s\n' "$1" $8 $5 $6 $7 "$(basename "$2")" $3 $4 >> "$HOW"
 }
 # v1.7.1 encoder, format 1 (f1_*): name input offset length level
 enc171() {
@@ -92,6 +100,20 @@ enc e_prng_s8        prng:777:8 0 10000 5 $ALL $LALL
 enc e_prng_s16       prng:65535:16 0 30000 5 $ALL $LALL
 enc e_prng_masked    prng:12345:0 0 20000 5 0x07 $LALL
 enc e_stored         lcg:1 0 4096 5 $ALL $LALL
+# adaptive blocks (levels 14-15, v2.2.0)
+RC=0x10
+enc r_l14_text       $SIL/dickens 100000 65536 14 $RC $LALL
+enc r_l15_xml        $SIL/xml 0 131072 15 0x1F $LALL
+enc r_l14_sao        $SIL/sao 0 100000 14 $RC $LALL
+enc r_x86_inner      $SIL/ooffice 1048576 65536 14 0x11 $LALL
+enc r_plane_lanes    $SIL/mr 2000000 131072 14 0x13 $LALL
+enc r_normal_wins    $AIT/A 0 100000 14 $RC $LALL
+enc r_tiny           $SIL/xml 0 200 14 $RC $LALL
+lzv x_lzma_l3p2      $SIL/dickens 100000 65536 3 0 2 6
+lzv x_lzma_lc0lp4    $SIL/ooffice 1048576 65536 0 4 0 9
+lzv x_lzma_lc4pb4    $SIL/xml 0 131072 4 0 4 6
+lzv x_lzma_lc1lp2pb1 $SIL/sao 0 100000 1 2 1 0
+lzv x_lzma_shortrep  $SIL/mr 2000000 65536 2 2 3 9
 # format 1, written by v1.7.1
 enc171 f1_lit5         $SIL/xml 0 20000 5
 enc171 f1_lit7         $SIL/dickens 100000 65536 5

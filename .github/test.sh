@@ -26,7 +26,7 @@ PY
 
 n=0
 for f in "$W"/in/*; do
-  for o in -0 --fast=2 --fast=1 -1 -3 -5 -8 -13 "--hc -9" "-1 -B3" "-1 -T4" "-3 -T0 -B4"; do
+  for o in -0 --fast=2 --fast=1 -1 -3 -5 -8 -13 -14 -15 "--hc1 -9" "--hc -1" "--hc -4" "--hc -9" "--hc -13" "--hc -15" "--hc -9 -T4" "--hc -1 -B7" "--hc -6 -B3 -T3" "-1 -B3" "-1 -T4" "-3 -T0 -B4" "-14 -B4 -T3"; do
     "$CLI" $o -c "$f" > "$W/c.lz6" 2> "$W/err" || { bad "compress $(basename "$f") $o: $(head -c 200 "$W/err")"; continue; }
     "$CLI" -d -c "$W/c.lz6" 2> "$W/err" | cmp -s - "$f" || { bad "round trip $(basename "$f") $o"; continue; }
     "$CLI" -d -T3 -c "$W/c.lz6" 2> "$W/err" | cmp -s - "$f" || { bad "round trip -T3 $(basename "$f") $o"; continue; }
@@ -72,6 +72,7 @@ for f in u16 nibnoisenib textnoise2 tnb; do for o in -1 -5 -8; do
 done; done
 # the seq test vectors (bakeoff/seqvec) decode with this tree, and LZ6_compress_seq_opt keeps to its masks
 LIBSRC="$ROOT/lib/lz6.c $ROOT/lib/lz6hc.c $ROOT/lib/lz6frame.c $ROOT/lib/xxhash.c $ROOT/lib/entropy/lz6fse.c $ROOT/lib/entropy/lz6huf.c $ROOT/lib/entropy/lz6seq.c"
+LIBSRC="$LIBSRC $ROOT/lib/hc2/lz6hc2_dec.c $ROOT/lib/hc2/lz6hc2_enc.c $ROOT/lib/hc2/lz6hc2_fast.c $ROOT/lib/hc2/lz6hc2_dfast.c $ROOT/lib/hc2/lz6hc2_mid.c $ROOT/lib/hc2/lz6hc2_opt.c"
 SV="$ROOT/bakeoff/seqvec"
 if ${CC:-cc} -O1 -I"$ROOT/lib" -I"$ROOT/lib/entropy" -o "$W/decchk" "$SV/decchk.c" $LIBSRC -lm 2> "$W/err" &&
    ${CC:-cc} -O1 -I"$ROOT/lib" -I"$ROOT/lib/entropy" -o "$W/encvec" "$SV/encvec.c" $LIBSRC -lm 2>> "$W/err" &&
@@ -83,7 +84,7 @@ if ${CC:-cc} -O1 -I"$ROOT/lib" -I"$ROOT/lib/entropy" -o "$W/decchk" "$SV/decchk.
     "$W/inspect" -s "$s" > /dev/null 2>&1 || bad "vector $(basename "$s"): the inspector cannot walk it"
     nv=$((nv+1))
   done
-  [ "$nv" -ge 79 ] || bad "only $nv seq vectors found"
+  [ "$nv" -ge 91 ] || bad "only $nv seq vectors found"
   # the bytes of every vector are those of the manifest (a checkout that normalises line ends corrupts them)
   tail -n +2 "$SV/MANIFEST.tsv" | while IFS=$'\t' read -r name sb ob ssha osha rest; do
     [ "$(sha256sum < "$SV/vectors/$name.seq" | cut -c1-64)" = "$ssha" ] || echo "FAIL vector $name.seq differs from its manifest checksum"
@@ -100,9 +101,50 @@ if ${CC:-cc} -O1 -I"$ROOT/lib" -I"$ROOT/lib/entropy" -o "$W/decchk" "$SV/decchk.
 else
   bad "the seq vector tools do not compile: $(head -c 300 "$W/err")"
 fi
+# levels 14-15 (adaptive blocks, v2.2.0): frame version '11' (2.0 and 2.1 refuse the frame), '10' below; smaller than -13 on text
+for lv in 13 14 15; do
+  "$CLI" -$lv -c "$W/in/text" > "$W/a$lv.lz6"
+  v=$(( $(od -An -tu1 -j4 -N1 "$W/a$lv.lz6") >> 6 ))
+  [ $lv -ge 14 ] && [ $v -ne 3 ] && bad "-$lv writes frame version $v, not 3"
+  [ $lv -lt 14 ] && [ $v -ne 2 ] && bad "-$lv writes frame version $v, not 2"
+done
+[ "$(wc -c < "$W/a14.lz6")" -lt "$(wc -c < "$W/a13.lz6")" ] || bad "-14 is not smaller than -13 on text"
+[ "$(wc -c < "$W/a15.lz6")" -le "$(wc -c < "$W/a14.lz6")" ] || bad "-15 is larger than -14 on text"
+"$CLI" -14 -B3 -c "$W/in/text" > "$W/r1.lz6"; "$CLI" -14 -B3 -T4 -c "$W/in/text" > "$W/r4.lz6"
+cmp -s "$W/r1.lz6" "$W/r4.lz6" || bad "-14 -T4 writes other bytes than one thread"
 # the output does not depend on the thread count
 "$CLI" -1 -B3 -c "$W/in/text" > "$W/t1.lz6"; "$CLI" -1 -B3 -T4 -c "$W/in/text" > "$W/t4.lz6"
 cmp -s "$W/t1.lz6" "$W/t4.lz6" || bad "-T4 writes other bytes than one thread"
+
+# hc v2 (--hc, v2.2.0): FLG bit 1 marks its frames (and only them), blocks of at most 16 MB (BD <= 5), the same bytes at any
+# thread count; --hc1 writes the classic hc frames (FLG bit 1 clear) and every level of both decodes
+flg() { od -An -tu1 -j4 -N1 "$1" | tr -d ' '; }
+bd() { echo $(( ($(od -An -tu1 -j5 -N1 "$1") >> 4) & 7 )); }
+for o in "--hc -1" "--hc -9 -B7" "--hc -15"; do
+  "$CLI" $o -c "$W/in/text" > "$W/h.lz6"; f=$(flg "$W/h.lz6")
+  [ $(( f & 2 )) = 2 ] || bad "$o: FLG $f without bit 1"
+  [ "$(bd "$W/h.lz6")" -le 5 ] || bad "$o: block size code $(bd "$W/h.lz6") above 5"
+done
+for o in -0 -1 -14 "--hc1 -9"; do "$CLI" $o -c "$W/in/text" > "$W/h.lz6"; f=$(flg "$W/h.lz6"); [ $(( f & 2 )) = 0 ] || bad "$o: FLG $f has bit 1"; done
+"$CLI" --hc -9 -B3 -c "$W/in/text" > "$W/h1.lz6"; "$CLI" --hc -9 -B3 -T4 -c "$W/in/text" > "$W/h4.lz6"
+cmp -s "$W/h1.lz6" "$W/h4.lz6" || bad "--hc -T4 writes other bytes than one thread"
+prev=0; for lv in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+  "$CLI" --hc -$lv -c "$W/in/text" > "$W/h.lz6" || { bad "--hc -$lv compress"; continue; }
+  "$CLI" -d -c "$W/h.lz6" | cmp -s - "$W/in/text" || bad "--hc -$lv round trip"
+  "$CLI" --hc1 -$lv -c "$W/in/binary" | "$CLI" -d -c | cmp -s - "$W/in/binary" || bad "--hc1 -$lv round trip"
+  s=$(wc -c < "$W/h.lz6"); [ $prev = 0 ] || [ "$s" -le "$prev" ] || bad "--hc -$lv ($s bytes) larger than -$((lv-1)) ($prev) on text"; prev=$s
+done
+# the hc v2 test vectors (bakeoff/hc2vec): every decoder agrees, the encoder writes the stored blocks byte for byte
+HV="$ROOT/bakeoff/hc2vec"
+if BUILD_ONLY=1 bash "$HV/mk.sh" "$W/hv" > "$W/err" 2>&1; then
+  RUN= VERIFY_OUT="$W/hv/VERIFY.tsv" bash "$HV/verify.sh" "$W/hv" > "$W/hvout" 2>&1 || bad "hc2 vectors: $(tail -5 "$W/hvout" | tr '\n' ' ' | head -c 400)"
+  echo "hc2 vectors: $(head -1 "$W/hvout")"
+else
+  bad "the hc2 vector tools do not compile: $(head -c 300 "$W/err")"
+fi
+# the token table of hc v2 is the one its generator writes; the shared library exports only the public hc v2 names (ELF)
+make -s -C "$ROOT/lib" tabcheck > "$W/err" 2>&1 || bad "$(cat "$W/err")"
+if [ "$(uname)" = Linux ]; then make -s -C "$ROOT/lib" symcheck > "$W/err" 2>&1 || bad "$(tail -3 "$W/err")"; fi
 
 # -c with several files: every frame goes to stdout, one after the other, and they decode as one stream
 "$CLI" -1 -c -m "$W/in/text" "$W/in/binary" "$W/in/empty" | "$CLI" -dc | cmp -s - <(cat "$W/in/text" "$W/in/binary" "$W/in/empty") || bad "-c -m to stdout"

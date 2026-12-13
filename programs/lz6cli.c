@@ -134,6 +134,7 @@ static int usage(void)
     DISPLAY( "Arguments :\n");
     DISPLAY( " -0       : Fast compression (default) \n");
     DISPLAY( " -1...-13 : seq engine: -1 compresses like the LZMA family's first level, higher == more compression but slower\n");
+    DISPLAY( " -14, -15 : seq engine with adaptive entropy coding: LZMA-class ratio and decoding speed\n");
     DISPLAY( " --fast[=N] : seq engine, fast tier (N = 1 or 2, larger is faster)\n");
     DISPLAY( " -d       : decompression (default for %s extension)\n", LZ6_EXTENSION);
     DISPLAY( " -z       : force compression\n");
@@ -155,8 +156,10 @@ static int usage_advanced(void)
     DISPLAY( " -t     : test compressed file integrity\n");
     DISPLAY( " -m     : multiple input files (implies automatic output filenames)\n");
     DISPLAY( " -B#    : Block size [1-7] = 64KB, 256KB, 1MB, 4MB, 16MB, 64MB, 256MB (default : 5 = 16MB;\n");
-    DISPLAY( "          a file larger than that gets 7 = 256MB, or 6 with --hc)\n");
-    DISPLAY( " -T#    : worker threads, 0 = all cores (default : 1). Compression: levels 1-15 (not --hc);\n");
+    DISPLAY( "          a file larger than that gets 7 = 256MB, 6 with --hc1, 5 with --hc;\n");
+    DISPLAY( "          --hc blocks are at most 16MB: -B6 and -B7 become -B5)\n");
+    DISPLAY( " -T#    : worker threads, 0 = all cores (default : 1). Compression: levels 1-15 and --hc (not --hc1;\n");
+    DISPLAY( "          --hc uses fewer threads if they would need more than half the memory);\n");
     DISPLAY( "          decompression: any file. Same output at any count. One block per thread:\n");
     DISPLAY( "          memory grows with -B and -T, and a file only speeds up if it has several blocks\n");
   //  DISPLAY( " -BD    : Block dependency (improve compression ratio)\n");
@@ -164,8 +167,10 @@ static int usage_advanced(void)
     DISPLAY( "--no-frame-crc : disable stream checksum (default:enabled)\n");
     DISPLAY( "--content-size : compressed frame includes original size (default:not present)\n");
     DISPLAY( "--[no-]sparse  : sparse mode (default:enabled on file, disabled on stdout)\n");
-    DISPLAY( "--hc           : use the classic LZ6-HC frame codec (levels 1-15) instead of the seq engine\n");
-    DISPLAY( "  (without --hc, levels 1-15 compress with the lz6seq entropy codec: LZ matcher + FSE/rANS)\n");
+    DISPLAY( "--hc           : levels 1-15 of hc v2, the byte-aligned LZ codec (fast decoding), instead of the seq engine\n");
+    DISPLAY( "--hc1          : the classic LZ6-HC frame codec (levels 1-15) of lz6 2.1 and older\n");
+    DISPLAY( "  (without them, levels 1-15 compress with the lz6seq entropy codec: LZ matcher + FSE/rANS;\n");
+    DISPLAY( "   decompression needs no option: the frame says which codec wrote it)\n");
     DISPLAY( "Benchmark arguments :\n");
     DISPLAY( " -b     : benchmark file(s)\n");
     DISPLAY( " -i#    : iteration loops [1-9](default : 3), benchmark mode only\n");
@@ -198,9 +203,14 @@ static int usage_longhelp(void)
     DISPLAY( "-0 => Fast compression (the classic LZ frame codec)\n");
     DISPLAY( "-1 ... -13 => the seq engine; higher number == more compression but slower. -1 compresses like the LZMA\n");
     DISPLAY( "              family's first level (about 28.8%% on Silesia) several times faster; -7 is a middle level\n");
+    DISPLAY( "-14, -15 => adaptive entropy coding (a range coder): about 3.4%% smaller than -13 on Silesia, decoded at\n");
+    DISPLAY( "              LZMA-class speed (around 100 MB/s); lz6 2.1 and older cannot read them\n");
     DISPLAY( "--fast[=N] => the seq engine's fast tier: --fast=1 (about 30.5%%, ~110 MB/s) or --fast=2 (about 32.6%%,\n");
     DISPLAY( "              ~140 MB/s); a larger N is faster. Before v1.6.12-pre -1 and -2 were these two and -N was -(N+2) now\n");
-    DISPLAY( "--hc       => levels 1-%d of the classic LZ6-HC frame codec (its own scale, unchanged)\n", LZ6HC_MAX_CLEVEL);
+    DISPLAY( "--hc       => levels 1-15 of hc v2 (since lz6 2.2.0): byte-aligned LZ blocks of at most 16 MB, decoded\n");
+    DISPLAY( "              much faster than the seq engine, larger files; --hc alone is level 1. lz6 2.1 and older\n");
+    DISPLAY( "              cannot read them (\"reservedFlag_set\")\n");
+    DISPLAY( "--hc1      => levels 1-%d of the classic LZ6-HC frame codec (what --hc was until lz6 2.1; its own scale)\n", LZ6HC_MAX_CLEVEL);
     DISPLAY( "\n");
     DISPLAY( "stdin, stdout and the console : \n");
     DISPLAY( "--------------------------------\n");
@@ -325,7 +335,8 @@ int main(int argc, char** argv)
             cLevel = n >= 2 ? -2 : -1;
             continue;
         }
-        if (!strcmp(argument,  "--hc")) { forceHC = 1; continue; }   /* classic LZ6-HC frame codec instead of the seq engine */
+        if (!strcmp(argument,  "--hc")) { forceHC = 2; continue; }   /* hc v2 frame codec (levels 1-15) instead of the seq engine */
+        if (!strcmp(argument,  "--hc1")) { forceHC = 1; continue; }  /* the classic LZ6-HC frame codec (--hc until lz6 2.1) */
 
 
         /* Short commands (note : aggregated short commands are allowed) */
@@ -512,7 +523,7 @@ int main(int argc, char** argv)
     {
         unsigned long long const knownSize = LZ6IO_GetFileSize(input_filename);
         if (knownSize > (unsigned long long)blockSize)
-            blockSize = LZ6IO_setBlockSizeID(forceHC ? 6 : 7);
+            blockSize = LZ6IO_setBlockSizeID(forceHC == 2 ? 5 : forceHC ? 6 : 7);
     }
 
     if (!decode) DISPLAYLEVEL(4, "Blocks size : %i KB\n", blockSize>>10);
@@ -584,10 +595,16 @@ int main(int argc, char** argv)
     /* IO Stream/File */
     LZ6IO_setNotificationLevel(displayLevel);
     /* Level mapping: 0 (default) = fast LZ frame; levels 1-15 and --fast=N (level -N) = the seq
-     * entropy engine unless --hc selects the classic LZ6-HC frame codec. The seq scale is
-     * 1..13 (14 and 15 are 13 for now) and -1, -2: see LZ6_compress_seq.
+     * entropy engine unless --hc selects hc v2 (levels 1-15, level 0 = 1) or --hc1 the classic LZ6-HC frame codec. The seq scale is
+     * 1..15 (14 and 15: adaptive blocks, decoded at LZMA-class speed) and -1, -2: see LZ6_compress_seq.
      * Decode is codec-agnostic: the frame layer dispatches on the magic. */
     if (cLevel != 0 && !forceHC) LZ6IO_setBlockCodec(1);
+    if (forceHC == 2 && !decode)
+    {
+        if (cLevel == 0) cLevel = 1;                       /* hc v2 has no level 0 */
+        if (blockSize > (16 << 20)) { DISPLAYLEVEL(2, "Note : hc v2 blocks are at most 16 MB (-B5)\n"); blockSize = LZ6IO_setBlockSizeID(5); }
+        LZ6IO_setBlockCodec(2);
+    }
     if (decode)
     {
       if (multiple_inputs && forceStdout)   /* -c: every file to stdout, one after the other */

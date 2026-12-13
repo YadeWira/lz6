@@ -9,7 +9,8 @@
 
 It started as a fork of [LZ5 v1.5] (itself a LZ4 derivative) and grew into its own codec family:
 
-- **Frame LZ/HC codec** — the classic LZ5-style byte-wise matcher, hardened and tuned.
+- **Frame LZ/HC codec** — the classic LZ5-style byte-wise matcher, hardened and tuned (`-0`, and `--hc1` since v2.2.0).
+- **hc v2** (`--hc`, v2.2.0) — a byte-aligned LZ block with split token, side and literal streams and two repeat offsets, for decoding speed: levels 1-15, blocks up to 16 MB, compressed on `-T#` threads ([lz6_HC2_format.md](lz6_HC2_format.md), test vectors in [bakeoff/hc2vec](bakeoff/hc2vec/)).
 - **seq engine** — an LZ match finder feeding an FSE/rANS entropy stage, with per-data-type transforms (byte-plane for interleaved floats, PRNG regeneration for pseudo-random data, order-0/order-1/huffman literal coding).
 - **LZ6S2** — per-block codec dispatch: every block inside one frame picks its own engine (seq / light-LZ / raw escape).
 - **LZ6S3** — content segmentation: the compressor tracks the byte-entropy profile while reading and cuts blocks at content shifts, so each region gets its own literal mode and transform.
@@ -34,7 +35,8 @@ v1.7.0 was the **first stable release**: the formats are frozen (the seq stream 
 lz6 -1 file                    # compress (seq engine: about the ratio of the LZMA family's first level, several times faster)
 lz6 -13 file                   # maximum compression
 lz6 --fast file                # the fast tier: speed over ratio (--fast=2 is faster still)
-lz6 --hc -9 file         # classic LZ6-HC frame codec
+lz6 --hc -9 file         # hc v2 (v2.2.0): larger files than the seq engine, much faster decoding
+lz6 --hc1 -9 file        # classic LZ6-HC frame codec (what --hc wrote until v2.1)
 lz6 -d file.lz6          # decompress (codec-agnostic, per-block dispatch)
 lz6 -1 -c file | lz6 -d -c     # pipes
 lz6 -m file1 file2       # multiple inputs
@@ -64,7 +66,7 @@ The decode column is whole-process wall time (read, page faults, checksum), so i
 
 Each thread works on one block, so the speed-up is bounded by the number of blocks: on large inputs the seq levels default to `-B7` (blocks up to 256MB, chosen for ratio), and `-B5` or `-B4` make more blocks for 0.6-0.8 points of ratio (`-1`: 28.17% default, 28.83% `-B5`) and a better speed-up (details in the [wiki](https://github.com/YadeWira/lz6/wiki/Benchmarks)).
 
-- Compression is threaded for the seq levels (`-1` to `-13`, `--fast`) only; `--hc` and `-0` compress on one thread (their output depends on the context that compresses a block). Decompression is threaded for every codec.
+- Compression is threaded for the seq levels (`-1` to `-15`, `--fast`) and for `--hc` (hc v2 blocks are independent; the command line starts fewer threads when they would need more than half the physical memory); `--hc1` and `-0` compress on one thread (their output depends on the context that compresses a block). Decompression is threaded for every codec.
 - Memory grows with `-B` and `-T` (about two blocks per thread, plus the compressor's tables).
 - For callers with their own threads, `lz6frame.h` has a block-level API (`LZ6F_compressBlockIndependent()`, `LZ6F_decompressBlockIndependent()`, ...); after `LZ6_seq_init()` the library has no mutable global state.
 
@@ -142,7 +144,7 @@ The library is MIT and BSD (permissive). The `lz6` command-line program links th
 
 ## Status
 
-**Stable since v1.7.0.** The compressed formats (frame, plain block, seq stream) are frozen: a stream written by v1.6.11-pre or any later version decodes with every later version. v2.0.0 added seq format 2 (written by 2.x, read by 2.x; format 1 stays readable). The shared library's soname is `liblz6.so.2` (`liblz6.so.1` up to v1.7.1); the API is what `lz6.h`, `lz6hc.h`, `lz6frame.h` and `lz6seq.h` declare.
+**Stable since v1.7.0.** The compressed formats (frame, plain block, seq stream) are frozen: a stream written by v1.6.11-pre or any later version decodes with every later version. v2.0.0 added seq format 2 (written by 2.x, read by 2.x; format 1 stays readable). v2.2.0 adds the hc v2 block (`--hc`, [lz6_HC2_format.md](lz6_HC2_format.md)) in frames marked by FLG bit 1, which 2.1 and older refuse with a header error; `--hc1` writes the classic frames, byte for byte as `--hc` did in 2.1. The shared library's soname is `liblz6.so.2` (`liblz6.so.1` up to v1.7.1); the API is what `lz6.h`, `lz6hc.h`, `lz6frame.h`, `lz6seq.h` and `lz6hc2.h` declare.
 
 **Not promised:** the bytes an encoder writes for the same input (levels are retuned between versions; 32-bit and 64-bit builds differ for some inputs; aarch64 and x86-64 agree). Within one build the output does not depend on the thread count or on where the input sits in memory.
 

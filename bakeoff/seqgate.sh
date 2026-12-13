@@ -10,12 +10,13 @@
 # (-DLZ6SEQ_NO_DYNAMIC_BMI2). Per clone, under ASAN+UBSan:
 #   pocs     hufpoc + scpoc, the two memory-safety bugs fixed by S0; both must run clean
 #   edge     synthetic round trips (sizes 0..300 and 1000..1000000, runs, repeats, random) at 7 levels
-#   tinyrt   round trips of tiny blocks (8..707 bytes) at levels -2 -1 1 2 3 4 5 6 7 9 10 11 12 13
+#   tinyrt   round trips of tiny blocks (8..707 bytes) at levels -2 -1 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
 #   xfuzz2   mutation fuzz (flips, truncation, random runs, header bytes) on real slices and on small
 #            synthetic streams, decoding from an exact-size copy of the mutant
 #   xdiff    only with REFTREE (a checkout of the reference decoder): the return value and an output hash of
 #            every mutant must equal the reference's. For decoder-only changes. For a backward-compatible format extension
-#            (XDIFF_EXT=1) a mutant the reference rejects may be accepted, but one the reference decodes must come out identical.
+#            (XDIFF_EXT=1) a mutant the reference rejects may be accepted, but one the reference decodes must come out identical
+#            (except a mutant whose flags have bit 6 set, which v2.2.0 gave a meaning: the new decoder may reject it).
 #   rpzero   two hand-built blocks with an explicit offset equal to rep0: the rep history rule (always push) is pinned
 #   planemerge  the SSE2 byte-plane merge against a scalar reference, every plane size 0..300 and random larger ones,
 #            exact-size heap buffers (once more with SSE2 compiled out)
@@ -29,6 +30,9 @@
 # shrunk at build time, and seqbig: real-size blocks that did not decode), prngtab (the table of first glibc random() draws the encoder scans, against the generator for all 65536 seeds), blockdec (the plain block decoder, LZ6_decompress_safe and _partial, on the empty input, every 1- and 2-byte input and
 # mutants of valid blocks of levels 0-15, from exact-size buffers; ASAN+UBSan), asan (round trips of 6 files x 7 levels + 25000 fuzz iterations, default build) and m32
 # (32-bit build with sanitizers, falling back to none when the toolchain has no 32-bit sanitizer runtime).
+# Last, hc2: the hc v2 checks of bakeoff/hc2/hc2gate.sh (lib/hc2, lz6 --hc): crafted blocks and PoCs, a differential fuzz and
+# a mutation fuzz against the independent reference decoder bakeoff/hc2vec/jref.c, random-parameter round trips, all 15
+# levels on the Silesia slices, context reuse, and test_mt under ThreadSanitizer; 64-bit and -m32, ASAN+UBSan.
 # Prints one PASS/FAIL line per check and a final "GATE PASS" or "GATE FAIL"; the exit status is 0 on a pass.
 #
 # Environment:
@@ -37,6 +41,7 @@
 #   TINY_N        tinyrt iterations (default 1000)
 #   HUF_N         hufdiff cases per clone (default 20000)
 #   BLOCK_N       blockdec mutants (default 100000)
+#   HC2_N         hc2 mutants and differential-fuzz iterations (default GATE_N / 4)
 #   XDIFF_EXT     1: xdiff accepts mutants that only the new decoder decodes (a format extension that keeps every old stream valid)
 #   SILESIA       directory with the Silesia files xml mr ooffice samba x-ray dickens
 #   SEQGATE_CPU   CPU number to pin every run to with taskset (default: not pinned)
@@ -75,10 +80,10 @@ S=($(srcs "$ROOT"))
 $CC -O2 -std=gnu11 "${INC[@]}" "$GATE/mkseq.c" "${S[@]}" -o "$W/mkseq" -lm || { echo "GATE FAIL (build mkseq)"; exit 8; }
 $CC -O2 -std=gnu11 "${INC[@]}" "$GATE/mkset.c" "${S[@]}" -o "$W/mkset" -lm || { echo "GATE FAIL (build mkset)"; exit 8; }
 
-# fuzz corpus: slices of real files at four levels (-2 1 6 13), plus small synthetic streams
+# fuzz corpus: slices of real files at five levels (-2 1 6 13 14; 14 writes adaptive blocks), plus small synthetic streams
 for f in xml mr ooffice samba x-ray; do head -c 300000 "$SIL/$f" > "$W/$f.s"; done
 head -c 200000 "$SIL/dickens" > "$W/dickens.s"
-for L in -2 1 6 13; do for f in "$W"/*.s; do run "$W/mkseq" $L "$f" "$W/set/$(basename "$f").L$L.seq"; done; done
+for L in -2 1 6 13 14; do for f in "$W"/*.s; do run "$W/mkseq" $L "$f" "$W/set/$(basename "$f").L$L.seq"; done; done
 "$W/mkset" "$W/set" > /dev/null
 
 grep -qw bmi2 /proc/cpuinfo 2>/dev/null || note "FAIL bmi2: this CPU has no BMI2, the BMI2 clone is not exercised"
@@ -121,8 +126,8 @@ for clone in bmi2 default; do
       if cmp -s "$W/xd_new_$clone.out" "$W/xd_ref_$clone.out" && [ -s "$W/xd_new_$clone.out" ]; then
         note "PASS xdiff $clone: $(wc -l < "$W/xd_new_$clone.out") mutants identical to REFTREE (rc + output hash)"
       elif [ -n "$XDIFF_EXT" ] && [ -s "$W/xd_new_$clone.out" ] && paste -d'|' "$W/xd_new_$clone.out" "$W/xd_ref_$clone.out" |
-           awk -F'|' '{ split($2, r, " "); if ($1 != $2) { if (r[2] != 0) bad++; else ext++ } } END { print ext + 0, bad + 0 > "/dev/stderr"; exit bad > 0 }' 2> "$W/xd_ext_$clone.txt"; then
-        note "PASS xdiff $clone (extension): $(wc -l < "$W/xd_new_$clone.out") mutants, every one the reference decodes is identical, $(cut -d' ' -f1 "$W/xd_ext_$clone.txt") more accepted only by the new decoder"
+           awk -F'|' '{ split($1, a, " "); split($2, r, " "); if ($1 != $2) { if (r[2] == 0) ext++; else if (a[2] == 0 && a[4] == 6) b6++; else bad++ } } END { print ext + 0, bad + 0, b6 + 0 > "/dev/stderr"; exit bad > 0 }' 2> "$W/xd_ext_$clone.txt"; then
+        note "PASS xdiff $clone (extension): $(wc -l < "$W/xd_new_$clone.out") mutants, every one the reference decodes is identical, $(cut -d' ' -f1 "$W/xd_ext_$clone.txt") more accepted only by the new decoder, $(cut -d' ' -f3 "$W/xd_ext_$clone.txt") with flags bit 6 (ignored before v2.2.0) rejected by it"
       else
         note "FAIL xdiff $clone: differs from REFTREE: $(cmp "$W/xd_new_$clone.out" "$W/xd_ref_$clone.out" 2>&1 | head -1)"
       fi
@@ -196,16 +201,16 @@ SLICES=("$W"/asan/*.s400k "$W"/asan/dickens.s "$W"/asan/samba.s "$W"/asan/x-ray.
 if $CC "${SAN[@]}" "${INC[@]}" "$GATE/rt.c" "${S[@]}" -o "$W/rt" -lm &&
    $CC "${SAN[@]}" "${INC[@]}" "$GATE/xfuzz.c" "${S[@]}" -o "$W/xfuzz" -lm; then
   bad=0
-  for L in -2 -1 1 2 3 4 5 6 7 8 9 10 11 12 13; do for f in "${SLICES[@]}"; do
+  for L in -2 -1 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do for f in "${SLICES[@]}"; do
     out=$(run "$W/rt" $L "$f" 2>&1); rc=$?
     if [ $rc -ne 0 ]; then bad=1; note "FAIL asan rt L$L $f rc=$rc: $(echo "$out" | flat 300)"; fi
   done; done
-  for L in -2 1 6 13; do for f in "$W"/asan/xml.s400k "$W"/asan/mr.s400k "$W"/asan/ooffice.s400k "$W"/asan/samba.s; do
+  for L in -2 1 6 13 14; do for f in "$W"/asan/xml.s400k "$W"/asan/mr.s400k "$W"/asan/ooffice.s400k "$W"/asan/samba.s; do
     run "$W/mkseq" $L "$f" "$W/asan/$(basename "$f").L$L.seq"
   done; done
   out=$(run "$W/xfuzz" 25000 "$W"/asan/*.seq 2>&1); rc=$?
   if [ $rc -ne 0 ]; then bad=1; note "FAIL asan xfuzz rc=$rc: $(echo "$out" | flat 400)"; fi
-  [ $bad -eq 0 ] && note "PASS asan: $((15 * ${#SLICES[@]})) round trips and $(echo "$out" | tail -1)"
+  [ $bad -eq 0 ] && note "PASS asan: $((17 * ${#SLICES[@]})) round trips and $(echo "$out" | tail -1)"
 else
   note "FAIL build asan"
 fi
@@ -217,7 +222,7 @@ fi
 if $CC "${M32[@]}" "${INC[@]}" "$GATE/rt.c" "${S[@]}" -o "$W/m32/rt" -lm &&
    $CC "${M32[@]}" "${INC[@]}" "$GATE/edge.c" "${S[@]}" -o "$W/m32/edge" -lm; then
   bad=0
-  for L in -2 1 6 13; do for f in "${SLICES[@]}"; do
+  for L in -2 1 6 13 14 15; do for f in "${SLICES[@]}"; do
     out=$(run "$W/m32/rt" $L "$f" 2>&1); rc=$?
     if [ $rc -ne 0 ]; then bad=1; note "FAIL m32 rt L$L $f rc=$rc: $(echo "$out" | flat 300)"; fi
   done; done
@@ -227,6 +232,12 @@ if $CC "${M32[@]}" "${INC[@]}" "$GATE/rt.c" "${S[@]}" -o "$W/m32/rt" -lm &&
 else
   note "FAIL build m32 (no 32-bit toolchain?)"
 fi
+
+# hc v2
+out=$(HC2_N="${HC2_N:-$((N / 4))}" SILESIA="$SIL" CC="$CC" bash "$ROOT/bakeoff/hc2/hc2gate.sh" "$W/hc2" 2>&1); rc=$?
+echo "$out"
+case "$out" in *FAIL*) fail=1 ;; esac
+[ $rc -eq 0 ] || { [ $fail -eq 1 ] || note "FAIL hc2gate rc=$rc"; fail=1; }
 
 if [ $fail -eq 0 ]; then
   echo "GATE PASS"

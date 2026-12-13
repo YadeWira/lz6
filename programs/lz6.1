@@ -89,9 +89,16 @@ only the latest one will be applied.
 .SS "Operation mode"
 .TP
 .BR \-\-hc
-Compress with the classic LZ6-HC frame codec (hash chains + binary
-tree, levels 1-15, a scale of its own that did not change) instead of the seq engine. Decompression is
-codec-agnostic: the frame magic selects the block coder automatically.
+Compress with hc v2 (since lz6 2.2.0) instead of the seq engine: byte-aligned LZ blocks of at most 16 MB
+(format: lz6_HC2_format.md), levels 1-15 (\-\-hc alone is level 1). The files are larger than the seq engine's,
+and decode much faster. lz6 2.1 and older refuse these files ("reservedFlag_set").
+.TP
+.BR \-\-hc1
+Compress with the classic LZ6-HC frame codec (hash chains + binary tree, levels 1-15, a scale of its own that did
+not change): what
+.B \-\-hc
+wrote until lz6 2.1, readable by every lz6 version.
+Decompression needs neither option: the frame header selects the block decoder automatically.
 .TP
 .BR \-z ", " \-\-compress
 Compress.
@@ -188,13 +195,21 @@ independently, and the resulting name of the compressed file will be
 .B \-B#
  block size, 1 to 7: B1= 64KB ; B2= 256KB ; B3= 1MB ; B4= 4MB ; B5= 16MB (the default) ; B6= 64MB ; B7= 256MB.
  A file larger than 16 MB gets 7 by default (6 with
+.B --hc1 ,
+5 with
 .B --hc ).
+ With
+.B --hc
+the blocks are at most 16 MB: 6 and 7 become 5.
  A number outside 1-7 is a usage error.
 .TP
 .B \-T#
  worker threads (default : 1; 0 = one per CPU core).
- Compression uses them for the seq engine (\-1 to \-13 and \-\-fast); with
+ Compression uses them for the seq engine (\-1 to \-15 and \-\-fast) and for
 .B --hc
+(which starts fewer threads when they would need more than half the physical memory: about 40 MB per thread
+at levels 1-7 up to 180 MB at 13-15 with 16 MB blocks, plus two blocks); with
+.B --hc1
 or
 .B -0
 it runs on one thread. Decompression uses them for any file.

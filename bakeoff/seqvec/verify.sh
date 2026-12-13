@@ -3,7 +3,8 @@
 #   bash verify.sh [WORK] [REFDIR]
 # WORK is the directory mk.sh built into (default ${TMPDIR:-/tmp}/lz6-seqvec). Columns of VERIFY.tsv:
 #   worktree  LZ6_decompress_seq of the working tree
-#   v2.0.0    the library of tag v2.0.0 (every vector: format 2 has no feature newer than 2.0.0, and 2.0.0 reads format 1)
+#   v2.0.0    the library of tag v2.0.0 (format 2 and format 1 vectors: it must decode them; the adaptive blocks of v2.2.0,
+#             r_* and x_*: it must reject them)
 #   v1.7.1    the library of tag v1.7.1, format 1 vectors (f1_*) only
 #   pyref     zpaq-std's Python reference decoder, when REFDIR (a directory with a copy of lz6seq_ref.py) is given;
 #             a vector it does not accept in its default (strict) mode is tried again with --lenient
@@ -21,6 +22,7 @@ one() {   # one vector -> one line
     [ -f "$o" ] || o=$WORK/$name.orig
     a=$("$WORK/decchk" "$s" "$o" 2>&1)
     b=$("$WORK/decchk200" "$s" "$o" 2>&1)
+    case $name in r_normal_wins) ;; r_*|x_*) case $b in OK*) b="FAIL: v2.0.0 decoded an adaptive block";; *) b="OK rejects (adaptive block)";; esac;; esac
     case $name in f1_*) c=$("$WORK/decchk171" "$s" "$o" 2>&1);; esac
     if [ -n "$REF" ]; then
         p=$(python3 "$HERE/pyref.py" "$REF" "$s" "$o" | cut -f2)

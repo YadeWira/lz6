@@ -115,6 +115,7 @@ static int LZ6_alloc_mem_HC_wl(LZ6HC_Data_Structure* ctx, int compressionLevel,
 {
     ctx->compressionLevel = compressionLevel;
     ctx->seqPrice = NULL;
+    ctx->xrep = (maxWindowLog >= 25 && compressionLevel >= 1 && compressionLevel <= LZ6HC_MAX_CLEVEL);   /* rows 1-15 = levels -2..13; rc rows are 16-17 */
     const int preparse = (compressionLevel == LZ6HC_SEQ_PRE_LEVEL && maxWindowLog >= 25);
     if (compressionLevel > g_maxCompressionLevel) ctx->compressionLevel = g_maxCompressionLevel;
     if (compressionLevel < 1) ctx->compressionLevel = LZ6HC_compressionLevel_default;
@@ -122,6 +123,10 @@ static int LZ6_alloc_mem_HC_wl(LZ6HC_Data_Structure* ctx, int compressionLevel,
     /* maxWindowLog >= 25 is the seq-codec allocation (LZ6_alloc_mem_HC_seq) */
     ctx->params = (maxWindowLog >= 25 ? LZ6HC_seqParameters : LZ6HC_defaultParameters)[ctx->compressionLevel];
     if (preparse) { ctx->params = LZ6HC_seqPreParameters; ctx->compressionLevel = 0; }
+    if (maxWindowLog >= 25 && compressionLevel >= LZ6HC_SEQ_RC_ROW && compressionLevel <= LZ6HC_SEQ_RC_ROW + 1) {
+        ctx->params = LZ6HC_seqRcParameters[compressionLevel - LZ6HC_SEQ_RC_ROW];
+        ctx->compressionLevel = compressionLevel;   /* for the tuning hook below; set back to the top row after it */
+    }
 #ifdef LZ6_SEQ_TUNING
     /* experiment hook: LZ6_SEQPARAMS_LEVEL=L LZ6_SEQPARAMS=H:H3:SN:SL:SUF:FS:STRAT */
     if (maxWindowLog >= 25 && getenv("LZ6_SEQPARAMS") && getenv("LZ6_SEQPARAMS_LEVEL")
@@ -135,9 +140,20 @@ static int LZ6_alloc_mem_HC_wl(LZ6HC_Data_Structure* ctx, int compressionLevel,
              * a 0-bit table would shift by 32 (every real table row has >= 13) */
             if (ctx->params.strategy >= LZ6HC_price_fast && ctx->params.strategy != LZ6HC_row
                 && ctx->params.hashLog3 < 8) ctx->params.hashLog3 = 8;
+            if (getenv("LZ6_ROWREPV")) ctx->params.rowRep = (U32)atoi(getenv("LZ6_ROWREPV"));
+        }
+    }
+    if (maxWindowLog >= 25 && preparse && getenv("LZ6_PREPARAMS")) {
+        unsigned h, h3, sn, sl, suf, fs, st;
+        if (sscanf(getenv("LZ6_PREPARAMS"), "%u:%u:%u:%u:%u:%u:%u", &h, &h3, &sn, &sl, &suf, &fs, &st) == 7) {
+            ctx->params.hashLog = h; ctx->params.hashLog3 = h3; ctx->params.searchNum = sn;
+            ctx->params.searchLength = sl; ctx->params.sufficientLength = suf;
+            ctx->params.fullSearch = fs; ctx->params.strategy = (LZ6HC_strategy)st;
+            if (getenv("LZ6_PREROWREP")) ctx->params.rowRep = (U32)atoi(getenv("LZ6_PREROWREP"));
         }
     }
 #endif
+    if (ctx->compressionLevel > g_maxCompressionLevel) ctx->compressionLevel = g_maxCompressionLevel;
     /* seq codec: the format carries offsets up to 2^25-1 (bucket 24), so a
      * bigger window is allowed there without touching the frame codec */
     if (maxWindowLog > (int)ctx->params.windowLog)
@@ -432,6 +448,29 @@ FORCE_INLINE void LZ6HC_Insert (LZ6HC_Data_Structure* ctx, const BYTE* ip)
 }
 
     
+/* 2.2, level 6 (lowest_price, seq engine only): the match finders' choice between a longer and a shorter match by
+ * integer seq-codec cost estimates, in quarter bits (a literal 4 bits, a match-length symbol 3 bits plus its extra bits,
+ * a new offset log2(offset) + 3 bits, at least 8, a repeat 2 bits) instead of the frame codec's byte codewords (a literal
+ * 8 bits against 16-32 for an offset; the seq codec charges a literal 2-6 bits). The other two uses of seq costs at
+ * level 6 (the drop-the-first-match test and more_profitable) were not taken: poly_5.46 +1.7%, poly_2.3dmf +0.5%,
+ * z64k_nib4 +0.14%. */
+#define LZ6HC_SC_LIT 16
+#define LZ6HC_SC_REP 8
+FORCE_INLINE int LZ6HC_scHb(size_t v) { return 31 - __builtin_clz((unsigned)v | 1u); }
+FORCE_INLINE int LZ6HC_scMatch(size_t mlen3, size_t off)
+{
+    const size_t ml = mlen3 + MINMATCH;
+    const int oc = off == 0 ? LZ6HC_SC_REP : 4 * (LZ6HC_scHb(off) < 5 ? 5 : LZ6HC_scHb(off)) + 12;
+    return oc + 12 + 4 * (ml >= 19 ? LZ6HC_scHb(ml - 3) - 3 : 0);
+}
+#define LZ6HC_SC_ON(ctx) ((ctx)->emitSeq && (ctx)->params.strategy == LZ6HC_lowest_price)
+FORCE_INLINE int LZ6HC_betterPriceSc(const LZ6HC_Data_Structure* ctx, size_t best_off, size_t best_common, size_t off, size_t common, size_t last_off)
+{
+    if (!LZ6HC_SC_ON(ctx)) return (int)LZ6HC_better_price(best_off, best_common, off, common, last_off);
+    return LZ6HC_scMatch(common - MINMATCH, off == last_off ? 0 : off)
+         < LZ6HC_scMatch(best_common - MINMATCH, best_off == last_off ? 0 : best_off) + LZ6HC_SC_LIT * (int)(common - best_common);
+}
+
 FORCE_INLINE int LZ6HC_FindBestMatch (LZ6HC_Data_Structure* ctx,   /* Index table will be updated */
                                                const BYTE* ip, const BYTE* const iLimit,
                                                const BYTE** matchpos)
@@ -495,7 +534,7 @@ FORCE_INLINE int LZ6HC_FindBestMatch (LZ6HC_Data_Structure* ctx,   /* Index tabl
             if (*(match+ml) == *(ip+ml) && (MEM_read32(match) == MEM_read32(ip)))
             {
                 mlt = MEM_count(ip+MINMATCH, match+MINMATCH, iLimit) + MINMATCH;
-				if (!ml || (mlt > ml && LZ6HC_better_price((ip - *matchpos), ml, (ip - match), mlt, ctx->last_off)))
+				if (!ml || (mlt > ml && LZ6HC_betterPriceSc(ctx, (ip - *matchpos), ml, (ip - match), mlt, ctx->last_off)))
 //                if (mlt > ml && (LZ6_NORMAL_MATCH_COST(mlt - MINMATCH, (ip - match == ctx->last_off) ? 0 : (ip - match)) < LZ6_NORMAL_MATCH_COST(ml - MINMATCH, (ip - *matchpos == ctx->last_off) ? 0 : (ip - *matchpos)) + (LZ6_NORMAL_LIT_COST(mlt - ml))))
                 { ml = mlt; *matchpos = match; }
             }
@@ -510,7 +549,7 @@ FORCE_INLINE int LZ6HC_FindBestMatch (LZ6HC_Data_Structure* ctx,   /* Index tabl
                 mlt = MEM_count(ip+MINMATCH, match+MINMATCH, vLimit) + MINMATCH;
                 if ((ip+mlt == vLimit) && (vLimit < iLimit))
                     mlt += MEM_count(ip+mlt, base+dictLimit, iLimit);
-                if (!ml || (mlt > ml && LZ6HC_better_price((ip - *matchpos), ml, (ip - match), mlt, ctx->last_off)))
+                if (!ml || (mlt > ml && LZ6HC_betterPriceSc(ctx, (ip - *matchpos), ml, (ip - match), mlt, ctx->last_off)))
              //   if (mlt > ml && (LZ6_NORMAL_MATCH_COST(mlt - MINMATCH, (ip - match == ctx->last_off) ? 0 : (ip - match)) < LZ6_NORMAL_MATCH_COST(ml - MINMATCH, (ip - *matchpos == ctx->last_off) ? 0 : (ip - *matchpos)) + (LZ6_NORMAL_LIT_COST(mlt - ml))))
                 { ml = mlt; *matchpos = base + matchIndex; }   /* virtual matchpos */
             }
@@ -748,7 +787,7 @@ FORCE_INLINE size_t LZ6HC_GetWiderMatch (
 					while ((ip + back > iLowLimit) && (match + back > lowPrefixPtr) && (ip[back - 1] == match[back - 1])) back--;
 					mlt -= back;
 
-					if (!longest || (mlt > longest && LZ6HC_better_price((ip + back - *matchpos), longest, (ip - match), mlt, ctx->last_off)))
+					if (!longest || (mlt > longest && LZ6HC_betterPriceSc(ctx, (ip + back - *matchpos), longest, (ip - match), mlt, ctx->last_off)))
 						//          if (!longest || (mlt > longest && LZ6_NORMAL_MATCH_COST(mlt - MINMATCH, (ip - match == ctx->last_off) ? 0 : (ip - match)) < LZ6_NORMAL_MATCH_COST(longest - MINMATCH, (ip+back - *matchpos == ctx->last_off) ? 0 : (ip+back - *matchpos)) + LZ6_NORMAL_LIT_COST(mlt - longest)))
 					{
 						*matchpos = match + back;
@@ -780,7 +819,7 @@ FORCE_INLINE size_t LZ6HC_GetWiderMatch (
 
                 mlt -= back;
 
-                if (!longest || (mlt > longest && LZ6HC_better_price((ip+back - *matchpos), longest, (ip - match), mlt, ctx->last_off)))
+                if (!longest || (mlt > longest && LZ6HC_betterPriceSc(ctx, (ip+back - *matchpos), longest, (ip - match), mlt, ctx->last_off)))
                 {
                     longest = (int)mlt;
                     *matchpos = match+back;
@@ -1245,16 +1284,36 @@ FORCE_INLINE int LZ6HC_encodeSequence (
  * codeword prices stay the default so the frame codec is unchanged */
 static inline unsigned LZ6HC_spLL(const LZ6HC_seqPrice* sp, size_t n) { return sp->ll[n < LZ6HC_SP_LEN ? n : LZ6HC_SP_LEN]; }
 static inline unsigned LZ6HC_spML(const LZ6HC_seqPrice* sp, size_t n) { return sp->ml[n < LZ6HC_SP_LEN ? n : LZ6HC_SP_LEN]; }
-static inline size_t LZ6HC_sp_price(const LZ6HC_seqPrice* sp, size_t litlen, size_t offset, size_t mlen3)
+/* the literals of a run ending at `end`: by position when the price carries per-literal costs, else `lit` each */
+static inline size_t LZ6HC_sp_lits(const LZ6HC_seqPrice* sp, const BYTE* end, size_t n)
 {
+    if (sp->litpre) { const size_t e = (size_t)(end - sp->litbase); return (size_t)(unsigned)(sp->litpre[e] - sp->litpre[e - n]); }
+    return (size_t)sp->lit * n;
+}
+static inline const LZ6HC_seqPrice* LZ6HC_sp_at(const LZ6HC_seqPrice* sp, const BYTE* end)
+{
+    return sp->tab ? sp->tab + ((size_t)(end - sp->litbase) >> sp->tablog) : sp;
+}
+static inline size_t LZ6HC_sp_price(const LZ6HC_seqPrice* sp0, const BYTE* end, size_t litlen, size_t offset, size_t mlen3)
+{
+    const LZ6HC_seqPrice* const sp = LZ6HC_sp_at(sp0, end);
     unsigned oc;
     if (offset == 0) oc = sp->rep0;
     else { unsigned b = 31u - (unsigned)__builtin_clz((unsigned)offset); oc = sp->of[(b < 25 ? b : 24) * 8 + (offset & 7)]; }
-    return (size_t)sp->lit * litlen + LZ6HC_spLL(sp, litlen) + LZ6HC_spML(sp, mlen3 + MINMATCH) + oc;
+    return LZ6HC_sp_lits(sp0, end, litlen) + LZ6HC_spLL(sp, litlen) + LZ6HC_spML(sp, mlen3 + MINMATCH) + oc;
 }
-#define OPT_PRICE(l, o, m3) (ctx->seqPrice ? LZ6HC_sp_price(ctx->seqPrice, (l), (o), (m3)) : LZ6HC_get_price((l), (o), (m3)))
-#define OPT_LITONLY(n)      (ctx->seqPrice ? (size_t)ctx->seqPrice->lit * (n) + LZ6HC_spLL(ctx->seqPrice, (n)) : (size_t)LZ6_LIT_ONLY_COST(n))
-#define OPT_LLEN(n)         (ctx->seqPrice ? (size_t)ctx->seqPrice->lit * (n) : (size_t)(n))
+/* a rep match by its stack index ri (0..2): the rep symbol's own price */
+static inline size_t LZ6HC_sp_price_rep(const LZ6HC_seqPrice* sp0, const BYTE* end, size_t litlen, unsigned ri, size_t mlen3)
+{
+    const LZ6HC_seqPrice* const sp = LZ6HC_sp_at(sp0, end);
+    const unsigned oc = ri == 0 ? sp->rep0 : ri == 1 ? sp->rep1 : sp->rep2;
+    return LZ6HC_sp_lits(sp0, end, litlen) + LZ6HC_spLL(sp, litlen) + LZ6HC_spML(sp, mlen3 + MINMATCH) + oc;
+}
+#define OPT_PRICE_R(e, l, ri, m3) (ctx->seqPrice ? LZ6HC_sp_price_rep(ctx->seqPrice, (e), (l), (ri), (m3)) : LZ6HC_get_price((l), 0, (m3)))
+/* `e` is where the literal run ends (the match start) */
+#define OPT_PRICE(e, l, o, m3) (ctx->seqPrice ? LZ6HC_sp_price(ctx->seqPrice, (e), (l), (o), (m3)) : LZ6HC_get_price((l), (o), (m3)))
+#define OPT_LITONLY(e, n)      (ctx->seqPrice ? LZ6HC_sp_lits(ctx->seqPrice, (e), (n)) + LZ6HC_spLL(LZ6HC_sp_at(ctx->seqPrice, (e)), (n)) : (size_t)LZ6_LIT_ONLY_COST(n))
+#define OPT_LLEN(e, n)         (ctx->seqPrice ? LZ6HC_sp_lits(ctx->seqPrice, (e), (n)) : (size_t)(n))
 
 int LZ6HC_seqLevelIsOptimal(int level)
 {
@@ -1295,6 +1354,44 @@ void LZ6HC_setSeqPrice(void* state, const LZ6HC_seqPrice* sp)
     ((LZ6HC_Data_Structure*)state)->seqPrice = sp;
 }
 
+void LZ6HC_getSeqSearch(const void* state, unsigned* sn, unsigned* suf, unsigned* fs)
+{
+    const LZ6HC_Data_Structure* ctx = (const LZ6HC_Data_Structure*)state;
+    *sn = ctx->params.searchNum; *suf = ctx->params.sufficientLength; *fs = ctx->params.fullSearch;
+}
+
+void LZ6HC_setSeqSearch(void* state, unsigned sn, unsigned suf, unsigned fs)
+{
+    LZ6HC_Data_Structure* ctx = (LZ6HC_Data_Structure*)state;
+    ctx->params.searchNum = sn; ctx->params.sufficientLength = suf; ctx->params.fullSearch = fs;
+}
+
+void LZ6HC_noXrep(void* state) { ((LZ6HC_Data_Structure*)state)->xrep = 0; }
+
+/* 2.2: LZMA's match + literal + rep0. The match (L bytes, offset o) starts at DP position s0 and reaches s0 + L at
+ * price p0; if the bytes one literal later match at o again, price that rep0 match at its full length. */
+#define TRY_COMBO_K(s0, L, o, p0, K)                                                                    \
+    if (xe3 && ctx->emitSeq && (size_t)(L) >= MINMATCH) {                                         \
+        const size_t q_ = (size_t)(s0) + (size_t)(L) + (K);                                             \
+        const BYTE* const qp_ = ip + q_;                                                                \
+        const U32 o_ = (U32)(o);                                                                        \
+        if (qp_ + MINMATCH <= matchlimit && q_ + MINMATCH < LZ6_OPT_NUM && MEM_read24(qp_) == MEM_read24(qp_ - o_)) { \
+            size_t rl_ = MEM_count(qp_, qp_ - o_, matchlimit);                                         \
+            if (q_ + rl_ >= LZ6_OPT_NUM) rl_ = LZ6_OPT_NUM - 1 - q_;                                    \
+            if (rl_ >= MINMATCH) {                                                                      \
+                const size_t p2_ = (size_t)(p0) + OPT_PRICE_R(qp_, (K), 0, rl_ - MINMATCH);             \
+                if (q_ + rl_ > last_pos || p2_ < (size_t)opt[q_ + rl_].price) {                         \
+                    const size_t pm_ = price, lm_ = litlen;                                             \
+                    litlen = 0; price = p2_;                                                            \
+                    SET_PRICE(q_ + rl_, rl_, o_, litlen, price);                                        \
+                    opt[q_ + rl_].litlen = -(int)(((L) << 2) | (K));   /* combo mark, see LZ6HC_optimal_t */ \
+                    price = pm_; litlen = lm_;                                                          \
+                }                                                                                       \
+            }                                                                                           \
+        }                                                                                               \
+    }
+#define TRY_COMBO(s0, L, o, p0) { TRY_COMBO_K(s0, L, o, p0, 1) }
+
 static int LZ6HC_compress_optimal_price (
     LZ6HC_Data_Structure* ctx,
     const BYTE* source,
@@ -1319,6 +1416,15 @@ static int LZ6HC_compress_optimal_price (
     BYTE* const oend = dest ? op + maxOutputSize : op;   /* the sequence collector passes no output buffer */
     const size_t sufficient_len = ctx->params.sufficientLength;
     const int faster_get_matches = (ctx->params.fullSearch == 0); 
+    /* 2.2, rows 14-15 (levels 12-13) only:
+     * - xe3: match + 1 or 2 literals + rep0 (LZMA's combo). At L8-L11 it cost 4-7% of their time (the DP windows get
+     *   longer) for 0.06% (S); at L7 (fullSearch 0) 2-3% for 0.05%, and poly_1.3dm +1.3%.
+     * - xe2: rep1 / rep2 at the window start, only where a window starts anyway (a rep0 or a found match). On nearly
+     *   incompressible data a window starts at almost every byte: ait_F at L8 took 11% more instructions for it, for
+     *   0.04% SIL / 0.01% AIT; and opening a window for a lone rep1/rep2 hit cost ait_F 18% of its instructions at L12
+     *   (24-40% of its time on a loaded machine) for no byte: gated, -0.01% SIL instead of -0.017%. */
+    const int xe3 = ctx->xrep && !faster_get_matches && ctx->compressionLevel >= 14;
+    const int xe2 = ctx->xrep && !faster_get_matches && ctx->compressionLevel >= 14;
  
 
     /* init */
@@ -1348,7 +1454,7 @@ static int LZ6HC_compress_optimal_price (
             do
             {
                 litlen = 0;
-                price = OPT_PRICE(llen, 0, mlen - MINMATCH) - OPT_LLEN(llen);
+                price = OPT_PRICE(ip, llen, 0, mlen - MINMATCH) - OPT_LLEN(ip, llen);
                 if (mlen > last_pos || price < (size_t)opt[mlen].price)
                     SET_PRICE(mlen, mlen, 0, litlen, price);
                 mlen--;
@@ -1357,9 +1463,11 @@ static int LZ6HC_compress_optimal_price (
         }
 
  
+        const size_t rep0_end = last_pos;
+
        best_mlen = (last_pos) ? last_pos : MINMATCH;
 
-       if (faster_get_matches && last_pos)
+       if (faster_get_matches && rep0_end)   /* only a rep0 skips the search (as before) */
            match_num = 0;
        else
        {
@@ -1399,16 +1507,63 @@ static int LZ6HC_compress_optimal_price (
            best_mlen = (matches[i].len < LZ6_OPT_NUM) ? matches[i].len : LZ6_OPT_NUM;
            LZ6_LOG_PARSER("%d: start Found mlen=%d off=%d best_mlen=%d last_pos=%d\n", (int)(ip-source), matches[i].len, matches[i].off, best_mlen, last_pos);
            U32 eff_off = (U32)matches[i].off;
-           if (ctx->emitSeq && (eff_off == (U32)ctx->last_off || eff_off == ctx->rep_off2 || eff_off == ctx->rep_off3)) eff_off = 0;
+           unsigned eff_ri = 0;
+           if (ctx->emitSeq && (eff_off == (U32)ctx->last_off || eff_off == ctx->rep_off2 || eff_off == ctx->rep_off3))
+           { eff_ri = eff_off == (U32)ctx->last_off ? 0 : eff_off == ctx->rep_off2 ? 1 : 2; eff_off = 0; }
+           const int ran0 = mlen <= best_mlen;
+           if (ctx->seqPrice && mlen <= best_mlen)
+           {   /* the prices below with the length-independent part computed once */
+                const LZ6HC_seqPrice* const spw = LZ6HC_sp_at(ctx->seqPrice, ip);
+                size_t pbase = LZ6HC_sp_lits(ctx->seqPrice, ip, llen) + LZ6HC_spLL(spw, llen) - OPT_LLEN(ip, llen);
+                if (eff_off) { const unsigned b = 31u - (unsigned)__builtin_clz((unsigned)eff_off); pbase += spw->of[(b < 25 ? b : 24) * 8 + (eff_off & 7)]; }
+                else pbase += eff_ri == 0 ? spw->rep0 : eff_ri == 1 ? spw->rep1 : spw->rep2;
+                litlen = 0;
+                while (mlen <= best_mlen)
+                {
+                    price = pbase + LZ6HC_spML(spw, mlen);
+                    if (mlen > last_pos || price < (size_t)opt[mlen].price)
+                        SET_PRICE(mlen, mlen, matches[i].off, litlen, price);
+                    mlen++;
+                }
+           }
            while (mlen <= best_mlen)
            {
                 litlen = 0;
-                price = OPT_PRICE(llen + litlen, eff_off, mlen - MINMATCH) - OPT_LLEN(llen);
+                price = (eff_off ? OPT_PRICE(ip, llen + litlen, eff_off, mlen - MINMATCH) : OPT_PRICE_R(ip, llen + litlen, eff_ri, mlen - MINMATCH)) - OPT_LLEN(ip, llen);
                 if (mlen > last_pos || price < (size_t)opt[mlen].price)
                     SET_PRICE(mlen, mlen, matches[i].off, litlen, price);
                 mlen++;
            }
+           if (ran0) TRY_COMBO(0, best_mlen, matches[i].off, price)
        }
+
+        /* rep1 / rep2 at the start position too (cur >= 1 already tries them), only where a window starts anyway (a rep0
+         * or a found match): alone they opened a window at most bytes of noisy data (ait_F L12 +18% instructions) */
+        {
+            if (xe2 && ctx->emitSeq)
+            for (int rix = 1; rix <= 2; rix++)
+            {
+                const U32 r = rix == 1 ? ctx->rep_off2 : ctx->rep_off3;
+                if (r == 0 || r == ctx->last_off || r > (U32)(ip - (ctx->base + ctx->dictLimit))) continue;
+                size_t rml = MEM_count(ip, ip - r, matchlimit);
+                if (rml < MINMATCH) continue;
+                /* no early exit at sufficient_len (it cost ait_G 0.1%): a longer normal match may still win. Priced up to
+                 * sufficient_len; past it the DP finds the same offset again as rep0 and ends the window there. */
+                if (rml > sufficient_len) rml = sufficient_len;
+                if (rml >= LZ6_OPT_NUM) rml = LZ6_OPT_NUM - 1;
+                price = OPT_PRICE_R(ip, llen, (unsigned)rix, rml - MINMATCH) - OPT_LLEN(ip, llen);
+                {
+                    size_t mm = rml;
+                    do
+                    {
+                        if (mm > last_pos || price < (size_t)opt[mm].price)
+                            { litlen = 0; SET_PRICE(mm, mm, r, litlen, price); }
+                        mm--;
+                    }
+                    while (mm >= MINMATCH);
+                }
+            }
+        }
 
         if (last_pos < MINMATCH) { ip++; continue; }
 
@@ -1428,20 +1583,20 @@ static int LZ6HC_compress_optimal_price (
                 
                 if (cur != litlen)
                 {
-                    price = opt[cur - litlen].price + OPT_LITONLY(litlen);
+                    price = opt[cur - litlen].price + OPT_LITONLY(inr, litlen);
                     LZ6_LOG_PRICE("%d: TRY1 opt[%d].price=%d price=%d cur=%d litlen=%d\n", (int)(inr-source), cur - litlen, opt[cur - litlen].price, price, cur, litlen);
                 }
                 else
                 {
-                    price = OPT_LITONLY(llen + litlen) - OPT_LLEN(llen);
+                    price = OPT_LITONLY(inr, llen + litlen) - OPT_LLEN(ip, llen);
                     LZ6_LOG_PRICE("%d: TRY2 price=%d cur=%d litlen=%d llen=%d\n", (int)(inr-source), price, cur, litlen, llen);
                 }
            }
            else
            {
                 litlen = 1;
-                price = opt[cur - 1].price + OPT_LITONLY(litlen);                  
-                LZ6_LOG_PRICE("%d: TRY3 price=%d cur=%d litlen=%d litonly=%d\n", (int)(inr-source), price, cur, litlen, OPT_LITONLY(litlen));
+                price = opt[cur - 1].price + OPT_LITONLY(inr, litlen);                  
+                LZ6_LOG_PRICE("%d: TRY3 price=%d cur=%d litlen=%d litonly=%d\n", (int)(inr-source), price, cur, litlen, OPT_LITONLY(inr, litlen));
            }
            
            mlen = 1;
@@ -1461,7 +1616,8 @@ static int LZ6HC_compress_optimal_price (
                  * chosen match at cur was (offset, mlen) starting from the
                  * stack at cur-mlen */
                 {
-                    U32 r0 = (U32)opt[cur-mlen].rep, r1 = (U32)opt[cur-mlen].rep2, r2 = (U32)opt[cur-mlen].rep3;
+                    const size_t from = opt[cur].litlen < 0 ? cur - mlen - (size_t)(-opt[cur].litlen) / 4 - (size_t)(-opt[cur].litlen & 3) : cur - mlen;
+                U32 r0 = (U32)opt[from].rep, r1 = (U32)opt[from].rep2, r2 = (U32)opt[from].rep3;
                     if (offset < 1 || (U32)offset == r0)
                     {
                         opt[cur].rep = (int)r0; opt[cur].rep2 = (int)r1; opt[cur].rep3 = (int)r2;
@@ -1520,30 +1676,35 @@ static int LZ6HC_compress_optimal_price (
 
                     if (cur != litlen)
                     {
-                        price = opt[cur - litlen].price + OPT_PRICE(litlen, 0, mlen - MINMATCH);
+                        price = opt[cur - litlen].price + OPT_PRICE(inr, litlen, 0, mlen - MINMATCH);
                         LZ6_LOG_PRICE("%d: TRY1 opt[%d].price=%d price=%d cur=%d litlen=%d\n", (int)(inr-source), cur - litlen, opt[cur - litlen].price, price, cur, litlen);
                     }
                     else
                     {
-                        price = OPT_PRICE(llen + litlen, 0, mlen - MINMATCH) - OPT_LLEN(llen);
+                        price = OPT_PRICE(inr, llen + litlen, 0, mlen - MINMATCH) - OPT_LLEN(ip, llen);
                         LZ6_LOG_PRICE("%d: TRY2 price=%d cur=%d litlen=%d llen=%d\n", (int)(inr-source), price, cur, litlen, llen);
                     }
                 }
                 else
                 {
                     litlen = 0;
-                    price = opt[cur].price + OPT_PRICE(litlen, 0, mlen - MINMATCH);
-                    LZ6_LOG_PRICE("%d: TRY3 price=%d cur=%d litlen=%d getprice=%d\n", (int)(inr-source), price, cur, litlen, OPT_PRICE(litlen, 0, mlen - MINMATCH));
+                    price = opt[cur].price + OPT_PRICE(inr, litlen, 0, mlen - MINMATCH);
+                    LZ6_LOG_PRICE("%d: TRY3 price=%d cur=%d litlen=%d getprice=%d\n", (int)(inr-source), price, cur, litlen, OPT_PRICE(inr, litlen, 0, mlen - MINMATCH));
                 }
 
                 best_mlen = mlen;
                 if (faster_get_matches)
                     skip_num = best_mlen;
+                TRY_COMBO(cur, mlen, opt[cur].rep, price)
 
                 LZ6_LOG_PARSER("%d: Found REP mlen=%d off=%d price=%d litlen=%d price[%d]=%d\n", (int)(inr-source), mlen, 0, price, litlen, cur - litlen, opt[cur - litlen].price);
 
+                /* each length at its own match-length price (2026-12, seq: the price of the longest was used for all) */
+                const LZ6HC_seqPrice* const spr_ = (ctx->xrep && ctx->emitSeq && ctx->seqPrice) ? LZ6HC_sp_at(ctx->seqPrice, inr) : NULL;
+                const size_t rbase_ = spr_ ? price - LZ6HC_spML(spr_, mlen) : 0;
                 do
                 {
+                    if (spr_) price = rbase_ + LZ6HC_spML(spr_, mlen);
                     if (cur + mlen > last_pos || price <= (size_t)opt[cur + mlen].price) // || ((price == opt[cur + mlen].price) && (opt[cur].mlen == 1) && (cur != litlen))) // at equal price prefer REP instead of MATCH
                         SET_PRICE(cur + mlen, mlen, 0, litlen, price);
                     mlen--;
@@ -1577,21 +1738,25 @@ static int LZ6HC_compress_optimal_price (
                 {
                     litlen = opt[cur].litlen;
                     if (cur != litlen)
-                        price = opt[cur - litlen].price + OPT_PRICE(litlen, 0, rmlen - MINMATCH);
+                        price = opt[cur - litlen].price + OPT_PRICE_R(inr, litlen, (unsigned)rix, rmlen - MINMATCH);
                     else
-                        price = OPT_PRICE(llen + litlen, 0, rmlen - MINMATCH) - OPT_LLEN(llen);
+                        price = OPT_PRICE_R(inr, llen + litlen, (unsigned)rix, rmlen - MINMATCH) - OPT_LLEN(ip, llen);
                 }
                 else
                 {
                     litlen = 0;
-                    price = opt[cur].price + OPT_PRICE(litlen, 0, rmlen - MINMATCH);
+                    price = opt[cur].price + OPT_PRICE_R(inr, litlen, (unsigned)rix, rmlen - MINMATCH);
                 }
 
                 if ((size_t)rmlen > best_mlen) best_mlen = rmlen;
+                TRY_COMBO(cur, rmlen, r, price)
                 {
+                    const LZ6HC_seqPrice* const spr_ = (ctx->xrep && ctx->seqPrice) ? LZ6HC_sp_at(ctx->seqPrice, inr) : NULL;
+                    const size_t rbase_ = spr_ ? price - LZ6HC_spML(spr_, (size_t)rmlen) : 0;
                     int mm = rmlen;
                     do
                     {
+                        if (spr_) price = rbase_ + LZ6HC_spML(spr_, (size_t)mm);
                         if (cur + mm > last_pos || price <= (size_t)opt[cur + mm].price)
                             SET_PRICE(cur + mm, mm, (int)r, litlen, price);
                         mm--;
@@ -1650,8 +1815,40 @@ static int LZ6HC_compress_optimal_price (
                  * match's source position (cur2) codes as a 2-bit rep flag.
                  * Seq-only — the frame format has no rep1/rep2 stack. */
                 U32 eff_off = (U32)matches[i].off;
-                if (ctx->emitSeq && (eff_off == (U32)opt[cur2].rep || eff_off == (U32)opt[cur2].rep2 || eff_off == (U32)opt[cur2].rep3)) eff_off = 0;
+                unsigned eff_ri = 0;
+                if (ctx->emitSeq && (eff_off == (U32)opt[cur2].rep || eff_off == (U32)opt[cur2].rep2 || eff_off == (U32)opt[cur2].rep3))
+                { eff_ri = eff_off == (U32)opt[cur2].rep ? 0 : eff_off == (U32)opt[cur2].rep2 ? 1 : 2; eff_off = 0; }
 
+                const int ran = mlen <= best_mlen;
+                if (ctx->seqPrice && mlen <= best_mlen)
+                {   /* the same prices as below, with the length-independent part computed once */
+                    const LZ6HC_seqPrice* const spw = LZ6HC_sp_at(ctx->seqPrice, ip + cur2);
+                    size_t pbase;
+                    if (opt[cur2].mlen == 1)
+                    {
+                        litlen = opt[cur2].litlen;
+                        if (cur2 != litlen)
+                            pbase = opt[cur2 - litlen].price + LZ6HC_sp_lits(ctx->seqPrice, ip + cur2, litlen) + LZ6HC_spLL(spw, litlen);
+                        else
+                            pbase = LZ6HC_sp_lits(ctx->seqPrice, ip + cur2, llen + litlen) + LZ6HC_spLL(spw, llen + litlen) - OPT_LLEN(ip, llen);
+                    }
+                    else
+                    {
+                        litlen = 0;
+                        pbase = opt[cur2].price + LZ6HC_spLL(spw, 0);
+                    }
+                    if (eff_off) { const unsigned b = 31u - (unsigned)__builtin_clz((unsigned)eff_off); pbase += spw->of[(b < 25 ? b : 24) * 8 + (eff_off & 7)]; }
+                    else pbase += eff_ri == 0 ? spw->rep0 : eff_ri == 1 ? spw->rep1 : spw->rep2;
+                    while (mlen <= best_mlen)
+                    {
+                        price = pbase + LZ6HC_spML(spw, mlen);
+                        if (cur2 + mlen > last_pos || price < (size_t)opt[cur2 + mlen].price)
+                        {
+                            SET_PRICE(cur2 + mlen, mlen, matches[i].off, litlen, price);
+                        }
+                        mlen++;
+                    }
+                }
                 while (mlen <= best_mlen)
                 {
                     if (opt[cur2].mlen == 1)
@@ -1659,14 +1856,14 @@ static int LZ6HC_compress_optimal_price (
                         litlen = opt[cur2].litlen;
 
                         if (cur2 != litlen)
-                            price = opt[cur2 - litlen].price + OPT_PRICE(litlen, eff_off, mlen - MINMATCH);
+                            price = opt[cur2 - litlen].price + (eff_off ? OPT_PRICE(ip + cur2, litlen, eff_off, mlen - MINMATCH) : OPT_PRICE_R(ip + cur2, litlen, eff_ri, mlen - MINMATCH));
                         else
-                            price = OPT_PRICE(llen + litlen, eff_off, mlen - MINMATCH) - OPT_LLEN(llen);
+                            price = (eff_off ? OPT_PRICE(ip + cur2, llen + litlen, eff_off, mlen - MINMATCH) : OPT_PRICE_R(ip + cur2, llen + litlen, eff_ri, mlen - MINMATCH)) - OPT_LLEN(ip, llen);
                     }
                     else
                     {
                         litlen = 0;
-                        price = opt[cur2].price + OPT_PRICE(litlen, eff_off, mlen - MINMATCH);
+                        price = opt[cur2].price + (eff_off ? OPT_PRICE(ip + cur2, litlen, eff_off, mlen - MINMATCH) : OPT_PRICE_R(ip + cur2, litlen, eff_ri, mlen - MINMATCH));
                     }
 
                     LZ6_LOG_PARSER("%d: Found2 pred=%d mlen=%d best_mlen=%d off=%d price=%d litlen=%d price[%d]=%d\n", (int)(inr-source), matches[i].back, mlen, best_mlen, matches[i].off, price, litlen, cur - litlen, opt[cur - litlen].price);
@@ -1678,6 +1875,7 @@ static int LZ6HC_compress_optimal_price (
 
                     mlen++;
                 }
+                if (ran) TRY_COMBO(cur2, best_mlen, matches[i].off, price)
             }
         } //  for (skip_num = 0, cur = 1; cur <= last_pos; cur++)
 
@@ -1700,6 +1898,13 @@ encode: // cur, last_pos, best_mlen, best_off have to be set
         {
             mlen = opt[cur].mlen;
             offset = opt[cur].off;
+            if (mlen > 1 && opt[cur].litlen < 0 && mlen <= cur)
+            {   /* combo: the rep0 match starts at q = cur - mlen, after k literals and the match (cm, offset) */
+                const size_t q = cur - mlen, k = (size_t)(-opt[cur].litlen & 3), cm = (size_t)(-opt[cur].litlen) >> 2;
+                for (size_t j = 0; j < k; j++) { opt[q - j].mlen = 1; opt[q - j].off = 0; }
+                opt[q - k].mlen = (int)cm; opt[q - k].off = (int)offset; opt[q - k].litlen = 0;
+                opt[cur].litlen = 0;
+            }
             opt[cur].mlen = (int)best_mlen; 
             opt[cur].off = (int)best_off;
             best_mlen = mlen;
@@ -2382,8 +2587,11 @@ static int LZ6HC_compress_row (
     BYTE* op = (BYTE*)dest;
     BYTE* const oend = dest ? op + maxOutputSize : op;   /* the sequence collector passes no output buffer */
     const U32 depth = ctx->params.fullSearch;
-    const U32 reps = ctx->params.rowRep & 3;                 /* LZ6_ROWREP: which repeat offsets to probe, see lz6common.h */
-    const int r12 = (int)((ctx->params.rowRep >> 8) & 255);   /* bits charged to a rep1/rep2 match */
+    const int xlz = ctx->xrep;
+    /* 2.2: rep1/rep2 penalty 8 bits (the table says 16) in the seq levels' own parses (xrep). (Row 6 = level 4 probing
+     * rep1/rep2 too, mask 2, gave L4 -0.08% for 2-4% of its time: not taken.) */
+    const U32 reps = ctx->params.rowRep & 3;   /* LZ6_ROWREP: which repeat offsets to probe, see lz6common.h */
+    const int r12 = xlz ? 8 : (int)((ctx->params.rowRep >> 8) & 255);   /* bits charged to a rep1/rep2 match */
 
     /* rows sized to the input (~ one slot per 4 bytes) but capped at
      * 2^hashLog slots: every position is inserted, so a table that
@@ -2471,8 +2679,12 @@ static int LZ6HC_compress_row (
                 const size_t l3 = LZ6HC_rowSearch(ctx, &r, nip, matchlimit, &o3);
                 if (l3 > l2) { l2 = l3; o2 = o3; }
             }
-            const int gain2 = (int)(l2 * 4) - (int)LZ6HC_highbit32(o2 == ctx->last_off ? 1 : o2);
-            const int gain1 = (int)(ml * 4) - (int)LZ6HC_highbit32(off == ctx->last_off ? 1 : off) + 4;
+            int gain2 = (int)(l2 * 4) - (int)LZ6HC_highbit32(o2 == ctx->last_off ? 1 : o2);
+            int gain1 = (int)(ml * 4) - (int)LZ6HC_highbit32(off == ctx->last_off ? 1 : off) + 4;
+            if (xlz) {   /* rep1 / rep2 cost r12, as in the first choice */
+                if (o2 != ctx->last_off && (o2 == ctx->rep_off2 || o2 == ctx->rep_off3)) gain2 = (int)(l2 * 4) - r12;
+                if (off != ctx->last_off && (off == ctx->rep_off2 || off == ctx->rep_off3)) gain1 = (int)(ml * 4) - r12 + 4;
+            }
             if (l2 >= 4 && gain2 > gain1) { ml = l2; off = o2; start = nip; }
             else break;
         }

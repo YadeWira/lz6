@@ -32,3 +32,7 @@ bakeoff/encode_baseline/* binary
 *.seq binary
 *.orig binary
 bakeoff/seqvec/vectors/* binary
+# hc v2 test vectors (bakeoff/hc2vec): exact bytes, like the seq vectors
+*.hc2 binary
+bakeoff/hc2vec/vectors/* binary
+bakeoff/clitest/old/* binary

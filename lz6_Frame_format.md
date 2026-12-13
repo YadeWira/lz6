@@ -80,13 +80,22 @@ Blocks may be coded by either engine within the same frame:
 |---|---|
 | bit 31 | block stored uncompressed (payload = raw bytes) |
 | bit 30 | block coded by the seq entropy coder (LZ match finding + FSE/rANS, see `lib/entropy/lz6seq.h`) |
-| bits 29-0 | payload size in bytes (max block 256MB fits) |
+| bit 29 | block coded in hc v2 (see [lz6_HC2_format.md](lz6_HC2_format.md)); only when bits 31-30 are clear and FLG bit 1 is set |
+| bits 29-0 | payload size in bytes (max block 256MB fits); bits 28-0 for an hc v2 block |
 
 - bit31 set: payload is raw input bytes; bits 30-0 all belong to the size.
 - bit31 clear, bit30 set: payload is a `LZ6_compress_seq` block
   (self-describing: flags + isize). Decoded by `LZ6_decompress_seq`.
-- bit31 clear, bit30 clear: payload is a classic LZ/HC-coded block,
-  decoded by the LZ block decoder.
+  Bit 29 belongs to the size.
+- bit31 clear, bit30 clear, bit29 set (since lz6 v2.2.0, only in a frame whose FLG bit 1 is set):
+  payload is an hc v2 block, bits 28-0 are its size. Decoded by `LZ6_decompress_hc2`, which reads
+  the decoded size from the block itself (at most Block Maximum Size, and at most 16 MB).
+- bit31 clear, bit30 clear, bit29 clear: payload is a classic LZ/HC-coded block,
+  decoded by the LZ block decoder (`LZ6_decompress_safe`).
+- bit31 clear, bit30 and bit29 both set: invalid.
+- A block with bit 29 set in a frame whose FLG bit 1 is clear is invalid. (A decoder older than
+  v2.2.0 never gets there: it refuses FLG bit 1 in the header. Were it to read such a block, bit 29
+  would make the size at least 512 MB, larger than any Block Maximum Size, and it would fail.)
 
 The frame descriptor, EndMark and content checksum are unchanged; blocks
 remain independently decodable. The encoder picks the codec per block:
@@ -150,9 +159,9 @@ and up to 11 bytes depending on optional parameters.
 
 __FLG byte__
 
-|  BitNb  |   7-6   |    5    |     4     |   3     |     2     |    1-0   |
-| ------- | ------- | ------- | --------- | ------- | --------- | -------- |
-|FieldName| Version | B.Indep | B.Checksum| C.Size  | C.Checksum|*Reserved*|
+|  BitNb  |   7-6   |    5    |     4     |   3     |     2     |    1    |    0     |
+| ------- | ------- | ------- | --------- | ------- | --------- | ------- | -------- |
+|FieldName| Version | B.Indep | B.Checksum| C.Size  | C.Checksum| HC2     |*Reserved*|
 
 
 __BD byte__
@@ -165,11 +174,23 @@ In the tables, bit 7 is highest bit, while bit 0 is lowest.
 
 __Version Number__
 
-2-bits field: “01”, or “10” (since lz6 v2.0.0) for a frame whose seq blocks may be in seq format 2
-(see [lz6_Seq_format.md](lz6_Seq_format.md)); the flag layout is the same for both.
-lz6 v2.0.0 writes “10” on seq frames and “01” on the others, and reads both;
-lz6 1.x accepts only “01”, so it refuses a 2.0 seq frame (headerVersion_wrong) instead of misreading it.
-Any other value cannot be decoded by this version of the specification.
+2-bits field: “01”, or “10” (since lz6 v2.0.0) for a frame whose seq blocks may be in seq format 2,
+or “11” (since lz6 v2.2.0) for a frame whose seq blocks may also be adaptive blocks
+(see [lz6_Seq_format.md](lz6_Seq_format.md)); the flag layout is the same for all three.
+lz6 v2.2.0 writes “11” on seq frames of levels 14 and 15, “10” on the other seq frames and “01” on the others,
+and reads all three; lz6 v2.0 and v2.1 accept “01” and “10”, so they refuse a frame of levels 14-15
+(headerVersion_wrong); lz6 1.x accepts only “01”.
+The value “00” cannot be decoded by this version of the specification.
+
+__HC2 flag__
+
+Since lz6 v2.2.0. If this flag is set, the frame may contain hc v2 blocks (block header bit 29,
+see [lz6_HC2_format.md](lz6_HC2_format.md)). It requires independent blocks (B.Indep = 1) and a
+Block Maximum Size of at most 16 MB (values 1-5); a decoder rejects a frame that sets it with any
+other block mode or size. The Version field keeps its meaning ("01" for the frames lz6 writes with
+`--hc`). Decoders older than v2.2.0 treat this bit as reserved and refuse the frame
+(reservedFlag_set), so they never misread an hc v2 block as a classic LZ/HC block.
+Frames without this flag are decoded exactly as before.
 
 __Block Independence flag__
 
@@ -216,6 +237,8 @@ The decoder may refuse to allocate block sizes above a (system-specific) size.
 Unused values may be used in a future revision of the spec.
 A decoder conformant to the current version of the spec
 is only able to decode blocksizes defined in this spec.
+A frame with the HC2 flag (FLG bit 1) uses values 1-5 only: an hc v2 block decodes to at most
+16 MB (2^24 bytes), so a writer asked for 6 or 7 writes 5.
 
 __Reserved bits__
 
@@ -335,3 +358,6 @@ Version changes
 1.0 : based on LZ4 Frame Format Description 1.5.1 (31/03/2015)
 
 2.0 : version “10” for seq frames with format 2 blocks (lz6 v2.0.0)
+
+2.2 : version “11” for seq frames that may hold adaptive blocks (levels 14-15, lz6 v2.2.0);
+FLG bit 1 (HC2) and block header bit 29 for hc v2 blocks (`lz6 --hc`, lz6 v2.2.0)

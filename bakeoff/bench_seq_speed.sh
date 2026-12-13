@@ -38,7 +38,8 @@ BIN=/tmp/lz6_bench_seq.$$
 trap 'rm -f "$BIN"' EXIT
 cc -O2 -std=c99 -Wall -I. $ASAN bakeoff/bench_seq.c \
     lib/lz6.o lib/lz6hc.o lib/lz6frame.o lib/xxhash.o lib/entropy/lz6fse.o \
-    lib/entropy/lz6seq.o lib/entropy/lz6huf.o -lm -o "$BIN"
+    lib/entropy/lz6seq.o lib/entropy/lz6huf.o lib/hc2/lz6hc2_dec.o lib/hc2/lz6hc2_enc.o lib/hc2/lz6hc2_fast.o \
+    lib/hc2/lz6hc2_dfast.o lib/hc2/lz6hc2_mid.o lib/hc2/lz6hc2_opt.o -lm -o "$BIN"
 
 FILES=""
 for f in A B C D E F G H; do

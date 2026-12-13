@@ -262,4 +262,18 @@ static int mt_hardware_threads(void)
 #endif
 }
 
+/* physical memory in bytes, 0 if unknown (caps the threads of memory-hungry codecs) */
+static unsigned long long mt_physical_memory(void)
+{
+#ifdef _WIN32
+    MEMORYSTATUSEX ms; ms.dwLength = sizeof(ms);
+    return GlobalMemoryStatusEx(&ms) ? (unsigned long long)ms.ullTotalPhys : 0;
+#elif defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
+    long const pages = sysconf(_SC_PHYS_PAGES), psize = sysconf(_SC_PAGESIZE);
+    return (pages > 0 && psize > 0) ? (unsigned long long)pages * (unsigned long long)psize : 0;
+#else
+    return 0;
+#endif
+}
+
 #endif /* LZ6MT_H */

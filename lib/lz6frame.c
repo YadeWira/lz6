@@ -51,6 +51,7 @@ You can contact the author at :
 **************************************/
 #include <stdlib.h>   /* malloc, calloc, free */
 #define ALLOCATOR(s)   calloc(1,s)
+#define DALLOCATOR(s)  malloc(s)   /* decoder tmp buffers: never read before written; malloc leaves untouched pages unfaulted */
 #define FREEMEM        free
 #include <string.h>   /* memset, memcpy, memmove */
 #include <stdio.h>
@@ -63,6 +64,7 @@ You can contact the author at :
 #include "lz6frame_static.h"
 #include "lz6.h"
 #include "lz6hc.h"
+#include "lz6hc2.h"
 #include "entropy/lz6seq.h"
 #include "xxhash.h"
 
@@ -103,6 +105,9 @@ typedef unsigned long long  U64;
 #define LZ6F_MAGICNUMBER 0x184D2206U
 #define LZ6F_BLOCKUNCOMPRESSED_FLAG 0x80000000U
 #define LZ6F_BLOCKSEQ_FLAG 0x40000000U      /* block coded by the seq engine */
+#define LZ6F_BLOCKHC2_FLAG 0x20000000U      /* block coded in hc v2 (lz6hc2.h); bits 31-30 clear, only in FLG_HC2 frames */
+#define LZ6F_FLG_HC2 0x02                   /* FLG bit 1: the frame may hold hc v2 blocks (older decoders: reservedFlag_set) */
+#define LZ6F_HC2_MAXBSID LZ6F_max16MB       /* hc v2 blocks are at most 16 MB (LZ6HC2_MAXBLOCK) */
 #define LZ6F_BLOCKSIZEID_DEFAULT LZ6F_max64KB
 #define LZ6F_DICT_SIZE (1 << 22)
 
@@ -111,6 +116,7 @@ static const size_t maxFHSize = 15;
 static const size_t BHSize = 4;
 static const int    minHClevel = 1;
 #define LZ6F_CCTX_SEQ 3   /* lz6CtxLevel sentinel: seq engine (no LZ/HC stream) */
+#define LZ6F_CCTX_HC2 4   /* lz6CtxLevel: lz6CtxPtr is an LZ6_hc2ctx_t */
 
 
 /**************************************
@@ -129,7 +135,7 @@ typedef struct LZ6F_cctx_s
     U64    totalInSize;
     XXH32_state_t xxh;
     void*  lz6CtxPtr;
-    U32    lz6CtxLevel;     /* 0: none;  1: LZ6_stream_t;  2: LZ6_streamHC_t;  3: seq engine */
+    U32    lz6CtxLevel;     /* 0: none;  1: LZ6_stream_t;  2: LZ6_streamHC_t;  3: seq engine;  4: LZ6_hc2ctx_t */
     void*  lightStream;     /* LZ6_stream_t for the light-LZ fallback on seq frames */
 } LZ6F_cctx_t;
 
@@ -153,7 +159,8 @@ typedef struct LZ6F_dctx_s
     size_t tmpOutStart;
     XXH32_state_t xxh;
     BYTE   header[16];
-    unsigned curBlockSeq;   /* current compressed block is seq-coded (bit30) */
+    unsigned curBlockSeq;   /* current compressed block: 0 LZ/HC, 1 seq-coded (bit30), 2 hc v2 (bit29) */
+    unsigned frameHC2;      /* FLG bit 1: bit-29 (hc v2) blocks allowed */
 } LZ6F_dctx_t;
 
 
@@ -262,12 +269,22 @@ static LZ6F_blockSizeID_t LZ6F_optimalBSID(const LZ6F_blockSizeID_t requestedBSI
 }
 
 
+/* hc v2 blocks are at most 16 MB: a larger (or default-resolved) block size is lowered for hc2 frames */
+static LZ6F_blockSizeID_t LZ6F_codecBSID(LZ6F_blockSizeID_t bsid, LZ6F_blockCodec_t codec)
+{
+    if (codec == LZ6F_blockCodec_hc2 && bsid > LZ6F_HC2_MAXBSID) return LZ6F_HC2_MAXBSID;
+    return bsid;
+}
+
+
 void LZ6F_freeStream(LZ6F_cctx_t* cctxPtr)
 {
     if (cctxPtr->lz6CtxLevel == 1)
         LZ6_freeStream((LZ6_stream_t*)cctxPtr->lz6CtxPtr);
     else if (cctxPtr->lz6CtxLevel == 2)
         LZ6_freeStreamHC((LZ6_streamHC_t*)cctxPtr->lz6CtxPtr);
+    else if (cctxPtr->lz6CtxLevel == LZ6F_CCTX_HC2)
+        LZ6_freeHC2((LZ6_hc2ctx_t*)cctxPtr->lz6CtxPtr);
     if (cctxPtr->lightStream) {
         LZ6_freeStream((LZ6_stream_t*)cctxPtr->lightStream);
         cctxPtr->lightStream = NULL;
@@ -285,7 +302,7 @@ size_t LZ6F_compressFrameBound(size_t srcSize, const LZ6F_preferences_t* prefere
     if (preferencesPtr!=NULL) prefs = *preferencesPtr;
     else memset(&prefs, 0, sizeof(prefs));
 
-    prefs.frameInfo.blockSizeID = LZ6F_optimalBSID(prefs.frameInfo.blockSizeID, srcSize);
+    prefs.frameInfo.blockSizeID = LZ6F_codecBSID(LZ6F_optimalBSID(prefs.frameInfo.blockSizeID, srcSize), prefs.frameInfo.blockCodec);
     prefs.autoFlush = 1;
 
     headerSize = maxFHSize;      /* header size, including magic number and frame content size*/
@@ -329,7 +346,7 @@ size_t LZ6F_compressFrame(void* dstBuffer, size_t dstMaxSize, const void* srcBuf
     if (prefs.frameInfo.contentSize != 0)
         prefs.frameInfo.contentSize = (U64)srcSize;   /* auto-correct content size if selected (!=0) */
 
-    prefs.frameInfo.blockSizeID = LZ6F_optimalBSID(prefs.frameInfo.blockSizeID, srcSize);
+    prefs.frameInfo.blockSizeID = LZ6F_codecBSID(LZ6F_optimalBSID(prefs.frameInfo.blockSizeID, srcSize), prefs.frameInfo.blockCodec);
     prefs.autoFlush = 1;
     if (srcSize <= LZ6F_getBlockSize(prefs.frameInfo.blockSizeID))
         prefs.frameInfo.blockMode = LZ6F_blockIndependent;   /* no need for linked blocks */
@@ -426,11 +443,24 @@ size_t LZ6F_compressBegin(LZ6F_compressionContext_t compressionContext, void* ds
     /* Resolve the block size first: the HC context sizes its window/chain table
        to the max block, and that window is fixed for the context's lifetime. */
     if (cctxPtr->prefs.frameInfo.blockSizeID == 0) cctxPtr->prefs.frameInfo.blockSizeID = LZ6F_BLOCKSIZEID_DEFAULT;
+    cctxPtr->prefs.frameInfo.blockSizeID = LZ6F_codecBSID(cctxPtr->prefs.frameInfo.blockSizeID, cctxPtr->prefs.frameInfo.blockCodec);
     {
         size_t const newMaxBlockSize = LZ6F_getBlockSize(cctxPtr->prefs.frameInfo.blockSizeID);
 
         /* ctx Management */
-        if (cctxPtr->prefs.frameInfo.blockCodec == LZ6F_blockCodec_seq)
+        if (cctxPtr->prefs.frameInfo.blockCodec == LZ6F_blockCodec_hc2)
+        {
+            /* hc v2: one-shot per block, no cross-block state; the context (workspace) is kept across
+             * frames and grows on demand with the block size and level */
+            if (cctxPtr->lz6CtxLevel != LZ6F_CCTX_HC2)
+            {
+                LZ6F_freeStream(cctxPtr);
+                cctxPtr->lz6CtxPtr = (void*)LZ6_createHC2();
+                if (cctxPtr->lz6CtxPtr == NULL) return (size_t)-LZ6F_ERROR_allocation_failed;
+                cctxPtr->lz6CtxLevel = LZ6F_CCTX_HC2;
+            }
+        }
+        else if (cctxPtr->prefs.frameInfo.blockCodec == LZ6F_blockCodec_seq)
         {
             /* seq engine: one-shot per block, no cross-block stream. The
              * seq wrapper reads the level from the cctx, so lz6CtxPtr
@@ -492,11 +522,13 @@ size_t LZ6F_compressBegin(LZ6F_compressionContext_t compressionContext, void* ds
 
     /* FLG Byte */
     /* Version: '10' for seq frames (lz6 2.0 seq blocks, which 1.x cannot read: it rejects the version),
-     * '01' otherwise */
-    *dstPtr++ = (BYTE)((((cctxPtr->prefs.frameInfo.blockCodec == LZ6F_blockCodec_seq) ? 2 : 1) << 6)
+     * '11' for seq frames of levels 14-15 (adaptive blocks, which 2.0-2.1 cannot read), '01' otherwise */
+    *dstPtr++ = (BYTE)((((cctxPtr->prefs.frameInfo.blockCodec == LZ6F_blockCodec_seq)
+                         ? (cctxPtr->prefs.compressionLevel >= 14 ? 3 : 2) : 1) << 6)
         + ((cctxPtr->prefs.frameInfo.blockMode & _1BIT ) << 5)    /* Block mode */
         + ((cctxPtr->prefs.frameInfo.contentChecksumFlag & _1BIT ) << 2)   /* Frame checksum */
-        + ((cctxPtr->prefs.frameInfo.contentSize > 0) << 3));   /* Frame content size */
+        + ((cctxPtr->prefs.frameInfo.contentSize > 0) << 3)   /* Frame content size */
+        + ((cctxPtr->prefs.frameInfo.blockCodec == LZ6F_blockCodec_hc2) ? LZ6F_FLG_HC2 : 0));   /* hc v2 blocks: older decoders refuse the frame */
     /* BD Byte */
     *dstPtr++ = (BYTE)((cctxPtr->prefs.frameInfo.blockSizeID & _3BITS) << 4);
     /* Optional Frame content size field */
@@ -551,19 +583,44 @@ static int LZ6F_localLZ6_decompress_seq(const char* src, char* dst, int compress
     return dSize ? (int)dSize : -1;
 }
 
+/* hc v2 blocks: same adapter; the block knows its decoded size, which must be <= maxDstCapacity */
+static int LZ6F_localLZ6_decompress_hc2(const char* src, char* dst, int compressedSize, int maxDstCapacity, const char* dict, int dictSize)
+{
+    (void)dict; (void)dictSize;
+    return LZ6_decompress_hc2(src, dst, compressedSize, maxDstCapacity);
+}
+
 /* LZ6S2: per-block codec dispatch.
  *  - seq frames (prefs.blockCodec == seq): each block is seq-coded; when the
  *    seq result gains < 25% over the raw input, the same block is retried
  *    with the fast LZ codec and the smaller output wins — those blocks
  *    decode at memcpy speed (bit30 clear).
  *  - LZ/HC frames: unchanged (bit30 never set).
- * Block header: bit31 = uncompressed escape, bit30 = seq-coded,
- * bits 29-0 = payload size (max block 256MB fits easily). */
+ *  - hc2 frames (prefs.blockCodec == hc2): each block is hc v2 (bit29 set),
+ *    or stored (bit31) when it does not shrink.
+ * Block header: bit31 = uncompressed escape, bit30 = seq-coded, bit29 = hc v2
+ * (bits 28-0 = payload size, blocks <= 16 MB), else bits 29-0 = payload size
+ * (max block 256MB fits easily). */
 static size_t LZ6F_compressBlock(void* dst, const void* src, size_t srcSize,
                                  compressFunc_t compress, LZ6F_cctx_t* cctxPtr)
 {
     BYTE* cSizePtr = (BYTE*)dst;
     U32 cSize;
+
+    if (cctxPtr->prefs.frameInfo.blockCodec == LZ6F_blockCodec_hc2)
+    {
+        /* capacity srcSize-1: a block that does not shrink is stored (bit31), never an hc v2 RAW block */
+        int const r = LZ6_compress_hc2((LZ6_hc2ctx_t*)cctxPtr->lz6CtxPtr, (const char*)src, (char*)(cSizePtr+4),
+                                       (int)srcSize, (int)(srcSize-1), cctxPtr->prefs.compressionLevel);
+        if (r > 0)
+        {
+            LZ6F_writeLE32(cSizePtr, (U32)r | LZ6F_BLOCKHC2_FLAG);
+            return (size_t)r + 4;
+        }
+        LZ6F_writeLE32(cSizePtr, (U32)srcSize + LZ6F_BLOCKUNCOMPRESSED_FLAG);
+        memcpy(cSizePtr+4, src, srcSize);
+        return srcSize + 4;
+    }
 
     if (cctxPtr->prefs.frameInfo.blockCodec == LZ6F_blockCodec_seq)
     {
@@ -1009,12 +1066,14 @@ static size_t LZ6F_decodeHeader(LZ6F_dctx_t* dctxPtr, const void* srcVoidPtr, si
     blockSizeID = (BD>>4) & _3BITS;
 
     /* validate */
-    if (version != 1 && version != 2) return (size_t)-LZ6F_ERROR_headerVersion_wrong;   /* 1: lz6 1.x, 2: 2.0 seq frames */
+    if (version == 0) return (size_t)-LZ6F_ERROR_headerVersion_wrong;   /* 1: lz6 1.x, 2: 2.0 seq frames, 3: 2.2 levels 14-15 */
     if (blockChecksumFlag != 0) return (size_t)-LZ6F_ERROR_blockChecksum_unsupported; /* Not supported for the time being */
-    if (((FLG>>0)&_2BITS) != 0) return (size_t)-LZ6F_ERROR_reservedFlag_set; /* Reserved bits */
+    if (((FLG>>0)&_1BIT) != 0) return (size_t)-LZ6F_ERROR_reservedFlag_set; /* Reserved bit (bit 1: hc v2, below) */
     if (((BD>>7)&_1BIT) != 0) return (size_t)-LZ6F_ERROR_reservedFlag_set;   /* Reserved bit */
     if (blockSizeID < 1) return (size_t)-LZ6F_ERROR_maxBlockSize_invalid;    /* 1-7 only supported values for the time being */
     if (((BD>>0)&_4BITS) != 0) return (size_t)-LZ6F_ERROR_reservedFlag_set;  /* Reserved bits */
+    if ((FLG & LZ6F_FLG_HC2) && (blockSizeID > LZ6F_HC2_MAXBSID || blockMode != LZ6F_blockIndependent))
+        return (size_t)-LZ6F_ERROR_maxBlockSize_invalid;                     /* hc v2: independent blocks of <= 16 MB */
 
     /* check */
     HC = LZ6F_headerChecksum(srcPtr+4, frameHeaderSize-5);
@@ -1024,6 +1083,9 @@ static size_t LZ6F_decodeHeader(LZ6F_dctx_t* dctxPtr, const void* srcVoidPtr, si
     dctxPtr->frameInfo.blockMode = (LZ6F_blockMode_t)blockMode;
     dctxPtr->frameInfo.contentChecksumFlag = (LZ6F_contentChecksum_t)contentChecksumFlag;
     dctxPtr->frameInfo.blockSizeID = (LZ6F_blockSizeID_t)blockSizeID;
+    dctxPtr->frameInfo.blockCodec = (FLG & LZ6F_FLG_HC2) ? LZ6F_blockCodec_hc2
+                                  : (version >= 2) ? LZ6F_blockCodec_seq : LZ6F_blockCodec_lz;
+    dctxPtr->frameHC2 = (FLG & LZ6F_FLG_HC2) ? 1 : 0;
     dctxPtr->maxBlockSize = LZ6F_getBlockSize(blockSizeID);
     if (contentSizeFlag)
         dctxPtr->frameRemainingSize = dctxPtr->frameInfo.contentSize = LZ6F_readLE64(srcPtr+6);
@@ -1038,9 +1100,9 @@ static size_t LZ6F_decodeHeader(LZ6F_dctx_t* dctxPtr, const void* srcVoidPtr, si
         FREEMEM(dctxPtr->tmpIn);
         FREEMEM(dctxPtr->tmpOutBuffer);
         dctxPtr->maxBufferSize = bufferNeeded;
-        dctxPtr->tmpIn = (BYTE*)ALLOCATOR(dctxPtr->maxBlockSize);
+        dctxPtr->tmpIn = (BYTE*)DALLOCATOR(dctxPtr->maxBlockSize);
         if (dctxPtr->tmpIn == NULL) return (size_t)-LZ6F_ERROR_GENERIC;
-        dctxPtr->tmpOutBuffer= (BYTE*)ALLOCATOR(dctxPtr->maxBufferSize);
+        dctxPtr->tmpOutBuffer= (BYTE*)DALLOCATOR(dctxPtr->maxBufferSize);
         if (dctxPtr->tmpOutBuffer== NULL) return (size_t)-LZ6F_ERROR_GENERIC;
     }
     dctxPtr->tmpInSize = 0;
@@ -1124,9 +1186,16 @@ size_t LZ6F_decompressBlockIndependent(void* dstBuffer, size_t dstCapacity, cons
         return n;
     }
     {
-        size_t const cSize = bh & 0x3FFFFFFFU;
+        size_t const cSize = bh & ((bh & LZ6F_BLOCKHC2_FLAG) ? 0x1FFFFFFFU : 0x3FFFFFFFU);
         int decoded;
         if (cSize == 0 || dstCapacity > 0x7FFFFFFFU) return (size_t)-LZ6F_ERROR_GENERIC;
+        if (bh & LZ6F_BLOCKHC2_FLAG)   /* hc v2 (the caller checked FLG bit 1); bit30 must be clear */
+        {
+            if (bh & LZ6F_BLOCKSEQ_FLAG) return (size_t)-LZ6F_ERROR_GENERIC;
+            decoded = LZ6_decompress_hc2((const char*)payload, (char*)dstBuffer, (int)cSize, (int)dstCapacity);
+            if (decoded < 0) return (size_t)-LZ6F_ERROR_decompressionFailed;
+            return (size_t)decoded;
+        }
         decoded = (bh & LZ6F_BLOCKSEQ_FLAG)
                 ? LZ6F_localLZ6_decompress_seq((const char*)payload, (char*)dstBuffer, (int)cSize, (int)dstCapacity, NULL, 0)
                 : LZ6F_decompress_safe((const char*)payload, (char*)dstBuffer, (int)cSize, (int)dstCapacity, NULL, 0);
@@ -1338,6 +1407,13 @@ size_t LZ6F_decompress(LZ6F_decompressionContext_t decompressionContext,
                     nextCBlockSize = bh & 0x7FFFFFFFU;   /* raw: bits 30-0 are size */
                     dctxPtr->curBlockSeq = 0;
                 }
+                else if (bh & LZ6F_BLOCKHC2_FLAG)
+                {
+                    /* hc v2: only in FLG_HC2 frames, never together with the seq flag */
+                    if (!dctxPtr->frameHC2 || (bh & LZ6F_BLOCKSEQ_FLAG)) return (size_t)-LZ6F_ERROR_GENERIC;
+                    nextCBlockSize = bh & 0x1FFFFFFFU;   /* bits 28-0 */
+                    dctxPtr->curBlockSeq = 2;
+                }
                 else
                 {
                     nextCBlockSize = bh & 0x3FFFFFFFU;   /* compressed: bit30 = seq flag */
@@ -1432,7 +1508,9 @@ size_t LZ6F_decompress(LZ6F_decompressionContext_t decompressionContext,
                 int (*decoder)(const char*, char*, int, int, const char*, int);
                 int decodedSize;
 
-                if (dctxPtr->curBlockSeq)
+                if (dctxPtr->curBlockSeq == 2)
+                    decoder = LZ6F_localLZ6_decompress_hc2;
+                else if (dctxPtr->curBlockSeq)
                     decoder = LZ6F_localLZ6_decompress_seq;
                 else if (dctxPtr->frameInfo.blockMode == LZ6F_blockLinked)
                     decoder = LZ6_decompress_safe_usingDict;
@@ -1459,7 +1537,9 @@ size_t LZ6F_decompress(LZ6F_decompressionContext_t decompressionContext,
                 int (*decoder)(const char*, char*, int, int, const char*, int);
                 int decodedSize;
 
-                if (dctxPtr->curBlockSeq)
+                if (dctxPtr->curBlockSeq == 2)
+                    decoder = LZ6F_localLZ6_decompress_hc2;
+                else if (dctxPtr->curBlockSeq)
                     decoder = LZ6F_localLZ6_decompress_seq;
                 else if (dctxPtr->frameInfo.blockMode == LZ6F_blockLinked)
                     decoder = LZ6_decompress_safe_usingDict;

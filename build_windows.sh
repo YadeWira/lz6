@@ -1,6 +1,6 @@
 #!/bin/sh
 # build_windows.sh - cross-compile the lz6 CLI for win64/win32 with mingw.
-# Mirrors programs/Makefile flags: -O3 for LZ/frame/CLI, -O2 for the seq
+# Mirrors programs/Makefile flags: -O3 for LZ/frame/hc v2/CLI, -O2 for the seq
 # codec (miscompiles under -O3). Static: no runtime DLLs needed on Win7+.
 # Usage: build_windows.sh outdir
 set -e
@@ -15,6 +15,10 @@ build_arch() {
     OBJS=""
     for f in lz6 lz6hc lz6frame; do
         $CC $BASE -O3 -c lib/$f.c -o "$OUT/${f}_${TAG}.o"
+        OBJS="$OBJS $OUT/${f}_${TAG}.o"
+    done
+    for f in lz6hc2_dec lz6hc2_enc lz6hc2_fast lz6hc2_dfast lz6hc2_mid lz6hc2_opt; do   # hc v2 (--hc)
+        $CC $BASE -O3 -c lib/hc2/$f.c -o "$OUT/${f}_${TAG}.o"
         OBJS="$OBJS $OUT/${f}_${TAG}.o"
     done
     $CC $BASE -O3 -c lib/xxhash.c -o "$OUT/xxhash_${TAG}.o"

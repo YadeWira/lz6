@@ -1,0 +1,111 @@
+name	x64	m32	a64
+a_all_kinds	OK 61	OK 61	OK 61
+a_every_token	OK 3118	OK 3118	OK 3118
+a_extensions	OK 372347	OK 372347	OK 372347
+a_initial_reps	OK 14	OK 14	OK 14
+a_long_offsets	OK 294617	OK 294617	OK 294617
+a_lz_empty	OK 0	OK 0	OK 0
+a_max_osize	OK 16777216	OK 16777216	OK 16777216
+a_offset_eq_pos	OK 44	OK 44	OK 44
+a_overlap	OK 4212	OK 4212	OK 4212
+a_raw_empty	OK 0	OK 0	OK 0
+a_raw	OK 100	OK 100	OK 100
+a_segments	OK 484	OK 484	OK 484
+a_stored_only	OK 77	OK 77	OK 77
+a_trailing_only	OK 40	OK 40	OK 40
+a_varint_nonminimal	OK 5	OK 5	OK 5
+a_wide_small_offsets	OK 58	OK 58	OK 58
+e_far_L01	OK 262144, same	OK 262144, same	OK 262144, same
+e_far_L02	OK 262144, same	OK 262144, same	OK 262144, same
+e_far_L03	OK 262144, same	OK 262144, same	OK 262144, same
+e_far_L04	OK 262144, same	OK 262144, same	OK 262144, same
+e_far_L05	OK 262144, same	OK 262144, same	OK 262144, same
+e_far_L06	OK 262144, same	OK 262144, same	OK 262144, same
+e_far_L07	OK 262144, same	OK 262144, same	OK 262144, same
+e_far_L08	OK 262144, same	OK 262144, same	OK 262144, same
+e_far_L09	OK 262144, same	OK 262144, same	OK 262144, same
+e_far_L10	OK 262144, same	OK 262144, same	OK 262144, same
+e_far_L11	OK 262144, same	OK 262144, same	OK 262144, same
+e_far_L12	OK 262144, same	OK 262144, same	OK 262144, same
+e_far_L13	OK 262144, same	OK 262144, same	OK 262144, same
+e_far_L14	OK 262144, same	OK 262144, same	OK 262144, same
+e_far_L15	OK 262144, same	OK 262144, same	OK 262144, same
+e_mixed_L01	OK 307200, same	OK 307200, same	OK 307200, same
+e_mixed_L02	OK 307200, same	OK 307200, same	OK 307200, same
+e_mixed_L03	OK 307200, same	OK 307200, same	OK 307200, same
+e_mixed_L04	OK 307200, same	OK 307200, same	OK 307200, same
+e_mixed_L05	OK 307200, same	OK 307200, same	OK 307200, same
+e_mixed_L06	OK 307200, same	OK 307200, same	OK 307200, same
+e_mixed_L07	OK 307200, same	OK 307200, same	OK 307200, same
+e_mixed_L08	OK 307200, same	OK 307200, same	OK 307200, same
+e_mixed_L09	OK 307200, same	OK 307200, same	OK 307200, same
+e_mixed_L10	OK 307200, same	OK 307200, same	OK 307200, same
+e_mixed_L11	OK 307200, same	OK 307200, same	OK 307200, same
+e_mixed_L12	OK 307200, same	OK 307200, same	OK 307200, same
+e_mixed_L13	OK 307200, same	OK 307200, same	OK 307200, same
+e_mixed_L14	OK 307200, same	OK 307200, same	OK 307200, same
+e_mixed_L15	OK 307200, same	OK 307200, same	OK 307200, same
+e_random_L01	OK 20000, same	OK 20000, same	OK 20000, same
+e_random_L02	OK 20000, same	OK 20000, same	OK 20000, same
+e_random_L03	OK 20000, same	OK 20000, same	OK 20000, same
+e_random_L04	OK 20000, same	OK 20000, same	OK 20000, same
+e_random_L05	OK 20000, same	OK 20000, same	OK 20000, same
+e_random_L06	OK 20000, same	OK 20000, same	OK 20000, same
+e_random_L07	OK 20000, same	OK 20000, same	OK 20000, same
+e_random_L08	OK 20000, same	OK 20000, same	OK 20000, same
+e_random_L09	OK 20000, same	OK 20000, same	OK 20000, same
+e_random_L10	OK 20000, same	OK 20000, same	OK 20000, same
+e_random_L11	OK 20000, same	OK 20000, same	OK 20000, same
+e_random_L12	OK 20000, same	OK 20000, same	OK 20000, same
+e_random_L13	OK 20000, same	OK 20000, same	OK 20000, same
+e_random_L14	OK 20000, same	OK 20000, same	OK 20000, same
+e_random_L15	OK 20000, same	OK 20000, same	OK 20000, same
+e_records_L01	OK 65520, same	OK 65520, same	OK 65520, same
+e_records_L02	OK 65520, same	OK 65520, same	OK 65520, same
+e_records_L03	OK 65520, same	OK 65520, same	OK 65520, same
+e_records_L04	OK 65520, same	OK 65520, same	OK 65520, same
+e_records_L05	OK 65520, same	OK 65520, same	OK 65520, same
+e_records_L06	OK 65520, same	OK 65520, same	OK 65520, same
+e_records_L07	OK 65520, same	OK 65520, same	OK 65520, same
+e_records_L08	OK 65520, same	OK 65520, same	OK 65520, same
+e_records_L09	OK 65520, same	OK 65520, same	OK 65520, same
+e_records_L10	OK 65520, same	OK 65520, same	OK 65520, same
+e_records_L11	OK 65520, same	OK 65520, same	OK 65520, same
+e_records_L12	OK 65520, same	OK 65520, same	OK 65520, same
+e_records_L13	OK 65520, same	OK 65520, same	OK 65520, same
+e_records_L14	OK 65520, same	OK 65520, same	OK 65520, same
+e_records_L15	OK 65520, same	OK 65520, same	OK 65520, same
+e_text_L01	OK 65536, same	OK 65536, same	OK 65536, same
+e_text_L02	OK 65536, same	OK 65536, same	OK 65536, same
+e_text_L03	OK 65536, same	OK 65536, same	OK 65536, same
+e_text_L04	OK 65536, same	OK 65536, same	OK 65536, same
+e_text_L05	OK 65536, same	OK 65536, same	OK 65536, same
+e_text_L06	OK 65536, same	OK 65536, same	OK 65536, same
+e_text_L07	OK 65536, same	OK 65536, same	OK 65536, same
+e_text_L08	OK 65536, same	OK 65536, same	OK 65536, same
+e_text_L09	OK 65536, same	OK 65536, same	OK 65536, same
+e_text_L10	OK 65536, same	OK 65536, same	OK 65536, same
+e_text_L11	OK 65536, same	OK 65536, same	OK 65536, same
+e_text_L12	OK 65536, same	OK 65536, same	OK 65536, same
+e_text_L13	OK 65536, same	OK 65536, same	OK 65536, same
+e_text_L14	OK 65536, same	OK 65536, same	OK 65536, same
+e_text_L15	OK 65536, same	OK 65536, same	OK 65536, same
+x_cn0	OK rejects	OK rejects	OK rejects
+x_lz_truncated	OK rejects	OK rejects	OK rejects
+x_match_past_segment	OK rejects	OK rejects	OK rejects
+x_nseq_too_big	OK rejects	OK rejects	OK rejects
+x_offset_past_start	OK rejects	OK rejects	OK rejects
+x_offset_zero	OK rejects	OK rejects	OK rejects
+x_osize_ne_n	OK rejects	OK rejects	OK rejects
+x_osize_over_16m	OK rejects	OK rejects	OK rejects
+x_raw_short	OK rejects	OK rejects	OK rejects
+x_rep_at_pos0	OK rejects	OK rejects	OK rejects
+x_seglen0	OK rejects	OK rejects	OK rejects
+x_seg_past_osize	OK rejects	OK rejects	OK rejects
+x_side_left_over	OK rejects	OK rejects	OK rejects
+x_stored_truncated	OK rejects	OK rejects	OK rejects
+x_trailing	OK rejects	OK rejects	OK rejects
+x_type2	OK rejects	OK rejects	OK rejects
+x_varint_2p32	OK rejects	OK rejects	OK rejects
+x_varint_6bytes	OK rejects	OK rejects	OK rejects
+x_varint_truncated	OK rejects	OK rejects	OK rejects

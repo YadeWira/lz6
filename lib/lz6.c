@@ -962,6 +962,11 @@ FORCE_INLINE int LZ6_decompress_generic(
     const int checkOffset = ((safeDecode) && (dictSize < (int)(LZ6_DICT_SIZE)));
 
     size_t last_off = 1;
+    /* Fast-path limits. Input: token, one literal-length byte, up to 32 literals read as 32 bytes, a 4-byte offset read and one
+     * match-length byte: 40 bytes ahead covers all of them. Output: up to 32 literals written as 32 bytes, then the match is
+     * checked against oend-16 before its 16-byte steps. */
+    const BYTE* const iFast = (inputSize  > 48) ? iend - 40 : (const BYTE*)source;
+    BYTE* const oFast       = (outputSize > 64) ? oend - 64 : (BYTE*)dest;
 
     /* Special cases */
     if ((partialDecoding) && (oexit> oend-MFLIMIT)) oexit = oend-MFLIMIT;                         /* targetOutputSize too high => decode everything */
@@ -982,6 +987,65 @@ FORCE_INLINE int LZ6_decompress_generic(
 
         /* get literal length */
         token = *ip++;
+
+        /* Fast path: literal run up to 32 bytes (with at most one extension byte), any offset class, a match length with at most
+         * one extension byte, offset >= 8 (>= 16 for matches longer than 16) inside the prefix, far from both ends. Everything
+         * else, untouched, goes through the general code below with all of its checks. */
+        if ((endOnInput) && (!partialDecoding) && likely(ip < iFast) && likely(op < oFast))
+        {
+            const unsigned lmask = (token >> 6) ? RUN_MASK2 : RUN_MASK;
+            const size_t ll = (token >> ML_BITS) & lmask;
+            if (likely(ll != lmask)) { MEM_copy8(op, ip); op += ll; ip += ll; }
+            else {
+                const size_t l2 = ll + ip[0];          /* one extension byte, at most 32 literals: 32-byte copy */
+                if (l2 > 32) goto _general;
+                MEM_copy16(op, ip+1);
+                MEM_copy16(op+16, ip+17);
+                op += l2; ip += l2 + 1;
+            }
+            if (token >> 7) { offset = *ip + (((token>>ML_RUN_BITS2)&3)<<8); ip++; }
+            else {
+                const unsigned c2 = (token >> 5) & 3;
+                const unsigned adv = 2u + (c2 == 2) - 2u * (c2 == 3);
+                offset = MEM_readLE32(ip) & ((1u << (8*adv)) - 1u);
+                ip += adv;
+                if (c2 == 3) offset = last_off;
+            }
+            last_off = offset;
+            if ((checkOffset) && (unlikely(offset - 1 >= (size_t)(op - lowLimit)))) goto _output_error;   /* Error : offset 0, or outside buffers */
+            match = op - offset;
+            if ((dict==usingExtDict) && (match < lowPrefix)) { length = token & ML_MASK; goto _have_matchlength; }
+            length = token & ML_MASK;
+            if (likely(length != ML_MASK))
+            {
+                if (likely(offset >= 8))
+                {
+                    MEM_copy8(op, match);
+                    MEM_copy8(op+8, match+8);
+                    op += length + MINMATCH;
+                    continue;
+                }
+                goto _have_matchlength;
+            }
+            {
+                const unsigned s = *ip;
+                if (unlikely(s == 255)) goto _have_matchlength;   /* several length bytes: general code */
+                ip++;
+                length += s + MINMATCH;
+            }
+            cpy = op + length;
+            if (likely(offset >= 16) && likely(cpy <= oend - 16))
+            {
+                MEM_copy16(op, match);
+                MEM_copy16(op+16, match+16);   /* length >= 10: at least one more step is likely */
+                if (length > 32) MEM_wildCopy16(op+32, match+32, cpy);
+                op = cpy;
+                continue;
+            }
+            length -= MINMATCH;
+            goto _have_matchlength_final;
+        }
+_general:
         if (token>>6)
         {
             if ((length=(token>>ML_BITS)&RUN_MASK2) == RUN_MASK2)
@@ -1077,10 +1141,11 @@ FORCE_INLINE int LZ6_decompress_generic(
 
         last_off = offset;
         match = op - offset;
-        if ((checkOffset) && (unlikely(match < lowLimit))) goto _output_error;   /* Error : offset outside buffers */
+        if ((checkOffset) && (unlikely(offset - 1 >= (size_t)(op - lowLimit)))) goto _output_error;   /* Error : offset 0, or outside buffers (distances: no pointer wrap) */
 
         /* get matchlength */
         length = token & ML_MASK;
+_have_matchlength:
         if (length == ML_MASK)
         {
             unsigned s;
@@ -1092,6 +1157,7 @@ FORCE_INLINE int LZ6_decompress_generic(
             } while (s==255);
             if ((safeDecode) && unlikely((size_t)(op+length)<(size_t)op)) goto _output_error;   /* overflow detection */
         }
+_have_matchlength_final:
         length += MINMATCH;
 
         /* check external dictionary */

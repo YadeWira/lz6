@@ -34,8 +34,9 @@ extern "C" {
 #endif
 
 /* Compress `src` (srcSize bytes) into `dst` (dstCap bytes).
- * `level`: 1..13, higher compresses more and is slower (1 is the entry level, about the ratio of the LZMA family's first;
- * 7 is the default when `level` is 0; 14 and 15 are 13 for now); -1 and -2 are the fast tier (-2 faster than -1, the CLI's
+ * `level`: 1..15, higher compresses more and is slower (1 is the entry level, about the ratio of the LZMA family's first;
+ * 7 is the default when `level` is 0; 14 and 15 write adaptive blocks, which are range-coded and decode at about the
+ * speed of an LZMA decoder, and which LZ6_decompress_seq before v2.2.0 rejects); -1 and -2 are the fast tier (-2 faster than -1, the CLI's
  * --fast=1 and --fast=2). Before v1.6.12-pre the scale was 1..15 with 1 and 2 the fast tier: its levels 3..15 are 1..13 here,
  * its 2 and 1 are -1 and -2.
  * Returns bytes written, or 0 on failure / if dst is too small.
@@ -56,6 +57,9 @@ size_t LZ6_compress_seq(const char* src, size_t srcSize,
  *   LZ6SEQ_BLOCK_PLANE_DELTA  the lanes of a plane block may carry the delta bit 0x80. Has no effect without
  *                             LZ6SEQ_BLOCK_PLANE
  *   LZ6SEQ_BLOCK_PRNG         PRNG regeneration blocks (flags 0x04)
+ *   LZ6SEQ_BLOCK_RC           adaptive blocks (flags 0x60, since v2.2.0): written by levels 14 and 15 only. Without it
+ *                             levels 14 and 15 write what level 13 writes. Its stream is a raw LZMA stream (see the
+ *                             Seq Stream Format); litMask does not apply to it
  * `litMask` says which literal modes may be written besides raw (mode 0), which is always allowed: an OR of
  * LZ6SEQ_LIT(mode) for the modes 1 (rANS order-0), 3 and 6 (rANS order-1 with 256 and 16 contexts), 5 (Huffman),
  * 7 (Huffman in 4 streams) and 8 (literal epochs: several sections, each in an allowed mode).
@@ -67,13 +71,14 @@ size_t LZ6_compress_seq(const char* src, size_t srcSize,
  *
  * With every bit set this is LZ6_compress_seq: LZ6_compress_seq(s, n, d, cap, level) is
  * LZ6_compress_seq_opt(s, n, d, cap, level, LZ6SEQ_BLOCK_ALL, LZ6SEQ_LIT_ALL) and writes the same bytes.
+ * (LZ6SEQ_BLOCK_ALL grew from 0x0F to 0x1F in v2.2.0: a caller that passed 0x0F gets no adaptive blocks.)
  * With less, each literal section is coded in the best mode that is left (without mode 7 the single Huffman stream
  * of mode 5 takes any count; without both, order-0 rANS at every level; with nothing, raw; mode 7 is still only
  * written from 4096 literals up and modes 3 and 6 only where LZ6_compress_seq tries them), and data that would
  * have been a block of a kind that is not allowed becomes a normal or a stored block. A mask costs ratio, a lot on
  * the data its block kind is made for (x86 code, 16-bit and float samples, text without Huffman or rANS literals):
  * nothing is promised about the size, only that the output is a valid stream of the allowed parts, which every
- * LZ6_decompress_seq from v2.0.0 on decodes. As with LZ6_compress_seq, the bytes written for a given input may
+ * LZ6_decompress_seq from v2.0.0 on decodes (from v2.2.0 when LZ6SEQ_BLOCK_RC is in the mask). As with LZ6_compress_seq, the bytes written for a given input may
  * change between versions.
  *
  * The restriction is a stable part of the API: the macros keep their values and their meaning, and a feature that a
@@ -87,7 +92,8 @@ size_t LZ6_compress_seq(const char* src, size_t srcSize,
 #define LZ6SEQ_BLOCK_PLANE       0x02u   /* byte-plane blocks (flag 0x08), lanes without the delta bit */
 #define LZ6SEQ_BLOCK_PLANE_DELTA 0x04u   /* plane lanes may carry the delta bit 0x80 (needs LZ6SEQ_BLOCK_PLANE) */
 #define LZ6SEQ_BLOCK_PRNG        0x08u   /* PRNG regeneration blocks (flag 0x04) */
-#define LZ6SEQ_BLOCK_ALL         0x0Fu
+#define LZ6SEQ_BLOCK_RC          0x10u   /* adaptive blocks (flags 0x60), levels 14 and 15 */
+#define LZ6SEQ_BLOCK_ALL         0x1Fu
 #define LZ6SEQ_LIT(mode)         (1u << (mode))   /* literal modes 1, 3, 5, 6, 7, 8; mode 0 (raw) is always allowed */
 #define LZ6SEQ_LIT_ALL           (LZ6SEQ_LIT(1)|LZ6SEQ_LIT(3)|LZ6SEQ_LIT(5)|LZ6SEQ_LIT(6)|LZ6SEQ_LIT(7)|LZ6SEQ_LIT(8))
 size_t LZ6_compress_seq_opt(const char* src, size_t srcSize,

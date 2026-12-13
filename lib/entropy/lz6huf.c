@@ -83,33 +83,60 @@ static int build_lengths(const unsigned* counts, int maxSym, uint8_t* len)
  * close exactly (the caller then falls back). */
 static int limit_lengths(const unsigned* counts, int maxSym, uint8_t* len, int L)
 {
+    /* optimal length-limited code (package-merge): the leaves in ascending (count, symbol) order; list d merges
+     * the leaves with the pairs of list d-1 (a leaf first on equal weight). The first 2n-2 items of list L
+     * give each leaf its length: one per list in which it is selected. The code is complete (Kraft sum 2^L). */
     int idx[256], n = 0;
     for (int i = 0; i <= maxSym; i++) if (len[i]) idx[n++] = i;
     if (n < 2) return 1;
+    if (n > (1 << L)) return 0;
     for (int i = 1; i < n; i++) {   /* ascending count, ties by symbol */
         const int v = idx[i];
         int j = i - 1;
         while (j >= 0 && counts[idx[j]] > counts[v]) { idx[j + 1] = idx[j]; j--; }
         idx[j + 1] = v;
     }
-    const long full = 1L << L;
+    enum { PM_MAXL = 16, PM_MAXN = 512 };
+    if (L > PM_MAXL) return 0;
+    uint64_t w[2][PM_MAXN];
+    uint8_t isleaf[PM_MAXL + 1][PM_MAXN];
+    int cnt[PM_MAXL + 1];
+    int cur = 0;
+    for (int i = 0; i < n; i++) { w[cur][i] = counts[idx[i]] ? counts[idx[i]] : 1; isleaf[1][i] = 1; }
+    cnt[1] = n;
+    for (int d = 2; d <= L; d++) {
+        const uint64_t* pw = w[cur];
+        uint64_t* nw = w[cur ^ 1];
+        const int np = cnt[d - 1] / 2;
+        int li = 0, pi = 0, k = 0;
+        while (li < n || pi < np) {
+            const uint64_t lw = li < n ? (uint64_t)(counts[idx[li]] ? counts[idx[li]] : 1) : ~(uint64_t)0;
+            const uint64_t pwv = pi < np ? pw[2 * pi] + pw[2 * pi + 1] : ~(uint64_t)0;
+            if (li < n && lw <= pwv) { nw[k] = lw; isleaf[d][k] = 1; li++; }
+            else { nw[k] = pwv; isleaf[d][k] = 0; pi++; }
+            k++;
+        }
+        cnt[d] = k;
+        cur ^= 1;
+    }
+    int nl[256];
+    for (int i = 0; i < n; i++) nl[i] = 0;
+    int take = 2 * n - 2;
+    for (int d = L; d >= 1 && take > 0; d--) {
+        if (take > cnt[d]) return 0;
+        int leaves = 0, packs = 0;
+        for (int k = 0; k < take; k++) { if (isleaf[d][k]) leaves++; else packs++; }
+        for (int i = 0; i < leaves; i++) nl[i]++;
+        take = 2 * packs;
+    }
     long K = 0;
     for (int i = 0; i < n; i++) {
-        if (len[idx[i]] > L) len[idx[i]] = (uint8_t)L;
-        K += 1L << (L - len[idx[i]]);
+        if (nl[i] < 1 || nl[i] > L) return 0;
+        K += 1L << (L - nl[i]);
     }
-    while (K > full) {
-        int moved = 0;
-        for (int i = 0; i < n && K > full; i++)
-            if (len[idx[i]] < L) { K -= 1L << (L - len[idx[i]] - 1); len[idx[i]]++; moved = 1; }
-        if (!moved) return 0;
-    }
-    for (int i = n - 1; i >= 0 && K < full; i--)
-        while (len[idx[i]] > 1 && K + (1L << (L - len[idx[i]])) <= full) {
-            K += 1L << (L - len[idx[i]]);
-            len[idx[i]]--;
-        }
-    return K == full;
+    if (K != (1L << L)) return 0;
+    for (int i = 0; i < n; i++) len[idx[i]] = (uint8_t)nl[i];
+    return 1;
 }
 
 /* ------------------------------------------------------------------ */

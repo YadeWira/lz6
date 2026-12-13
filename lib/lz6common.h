@@ -287,6 +287,8 @@ struct LZ6HC_Data_s
      * code as cheap 2-bit rep flags. */
     U32   rep_off2;
     U32   rep_off3;
+    int   xrep;   /* 2.2: seq levels 1-13 (extra rep handling in the parsers); 0 for the pre-parse, levels 14-15 and the
+                   * row-4 byte-plane lanes (LZ6HC_noXrep) */
     LZ6HC_parameters params;
     /* Sequence-emit hook (Paso 1 of the lz6→ozip pipeline). When emitSeq is
        non-NULL, the encoder skips writing the literal+match codeword and
@@ -317,7 +319,7 @@ typedef struct
 	int price;
 	int off;
 	int mlen;
-	int litlen;
+	int litlen;   /* < 0 at a match position = reached by a combo: -(first match length << 2 | literals) */
    	int rep;
 	/* hypothetical MTF rep-stack positions 1..2 at this DP position
 	 * (rep == position 0 / last_off). Maintained by the optimal parser's
@@ -385,6 +387,15 @@ static const LZ6HC_parameters LZ6HC_defaultParameters[LZ6HC_MAX_CLEVEL+1] =
 static const LZ6HC_parameters LZ6HC_seqPreParameters =
     { MAXD_LOG,   MAXD_LOG, 15, 13,     1,  6,     0,  0, LZ6HC_price_fast       };
 
+/* Levels 14-15 (adaptive blocks): the parse rows LZ6HC_SEQ_RC_ROW and LZ6HC_SEQ_RC_ROW + 1, seq codec only (row 15 as
+ * far as everything else is concerned). Level 14 parses with the first; level 15 parses twice, once with each, and
+ * keeps the smaller block. */
+static const LZ6HC_parameters LZ6HC_seqRcParameters[2] =
+{
+    { MAXD_LOG, MAXD_LOG+1, 23, 12,    64,  4,   128,  2, LZ6HC_optimal_price_bt }, // row 16: row 15's search
+    { MAXD_LOG, MAXD_LOG+1, 24, 12,   256,  4,   512,  2, LZ6HC_optimal_price_bt }, // row 17: deeper, longer sufficient length
+};
+
 static const LZ6HC_parameters LZ6HC_seqParameters[LZ6HC_MAX_CLEVEL+1] =
 {
     /* Retuned 2026-09-24 as a strictly monotonic ladder (ratio and encode
@@ -408,15 +419,15 @@ static const LZ6HC_parameters LZ6HC_seqParameters[LZ6HC_MAX_CLEVEL+1] =
     {        0,          0,  0,  0,     0,  0,     0,  0, LZ6HC_fast             }, // level 0 - never used
     { MAXD_LOG,   MAXD_LOG, 15,  2,     1,  6,    20,  0, LZ6HC_fast1            }, // level 1   fast1: H15, 1 way (2.0: 2 -> 1, the epochs' cost back), no rep1/rep2, 2 indexed per end (hashLog3 = positions, searchNum = ways, fullSearch = rep3)
     { MAXD_LOG,   MAXD_LOG, 19,  3,     1,  6,    22,  1, LZ6HC_fast1            }, // level 2   fast1: H19, 1 way (2.0: 2 -> 1), rep3, 3 indexed per end, 4 MB window
-    { MAXD_LOG,   MAXD_LOG, 10,  0,     8,  6,    21,  0, LZ6HC_row, LZ6_ROWREP(3, 16) }, // row 3 = -1   2.0: 1.7.1's -1 with 8 candidates; 2.0.1: row slots capped at 2^21 (6% faster, 0.4% larger)
-    { MAXD_LOG,   MAXD_LOG, 10,  0,    16,  6,    22,  0, LZ6HC_row, LZ6_ROWREP(3, 16) }, // row 4 = -2   2.0: 1.7.1's -1
+    { MAXD_LOG,   MAXD_LOG, 10,  0,    10,  6,    21,  0, LZ6HC_row, LZ6_ROWREP(3, 16) }, // row 3 = 1   2.2: 8 -> 10 candidates (12 gave 0.17% more, over the time budget with the entropy changes);   2.0: 1.7.1's -1 with 8 candidates; 2.0.1: row slots capped at 2^21 (6% faster, 0.4% larger)
+    { MAXD_LOG,   MAXD_LOG, 10,  0,    16,  6,    22,  0, LZ6HC_row, LZ6_ROWREP(3, 16) }, // row 4 = 2   2.0: 1.7.1's -1 (2.2: 32-slot rows with 20 candidates gave 0.3% more for +4% time: not taken)
     { MAXD_LOG,   MAXD_LOG, 10,  0,    16,  5,    22,  1, LZ6HC_row, LZ6_ROWREP(3, 16) }, // row 5 = -3   2.0: 1.7.1's -2
     { MAXD_LOG,   MAXD_LOG, 10,  5,    32,  5,    23,  2, LZ6HC_row              }, // row 6 = -4   2.0: 1.7.1's -3
     { MAXD_LOG,   MAXD_LOG, 10,  5,    32,  5,    24,  2, LZ6HC_row, LZ6_ROWREP(3, 16) }, // row 7 = -5   2.0: 1.7.1's -4
-    { MAXD_LOG,   MAXD_LOG, 15, 13,    16,  6,     0,  0, LZ6HC_lowest_price     }, // row 8 = -6   2.0: 1.7.1's -5
-    { MAXD_LOG, MAXD_LOG+1, 23, 16,    10,  4,    48,  0, LZ6HC_optimal_price_bt }, // row 9 = -7   2.0: 1.7.1's -6
-    { MAXD_LOG, MAXD_LOG+1, 23, 14,    16,  4,    48,  1, LZ6HC_optimal_price_bt }, // row 10 = -8   2.0: 1.7.1's -8 with sufficient length 48
-    { MAXD_LOG, MAXD_LOG+1, 23, 14,    16,  4,    64,  1, LZ6HC_optimal_price_bt }, // row 11 = -9  2.0: 1.7.1's -8
+    { MAXD_LOG,   MAXD_LOG, 15, 16,    18,  6,     0,  0, LZ6HC_lowest_price     }, // row 8 = 6   2.2: H3 13 -> 16 (S -0.01%); 16 -> 18 searches and the finders' seq-cost choice (lz6hc.c): the 166-file total had gone above level 5's (18: -0.024% under it, 2.7% more instructions; 20: -0.05%, 4.2%);   2.0: 1.7.1's -5
+    { MAXD_LOG, MAXD_LOG+1, 23, 12,    10,  4,    48,  0, LZ6HC_optimal_price_bt }, // row 9 = 7   2.2: H3 16 -> 12 (S -0.22%, no time; 11 or 12 searches gave 0.3 or 0.6% more but went over the time budget with the price changes);   2.0: 1.7.1's -6
+    { MAXD_LOG, MAXD_LOG+1, 23, 14,    20,  4,    48,  1, LZ6HC_optimal_price_bt }, // row 10 = 8   2.2: 16 -> 20 searches (24 went over the time budget with the other changes);   2.0: 1.7.1's -8 with sufficient length 48
+    { MAXD_LOG, MAXD_LOG+1, 23, 12,    20,  4,    64,  1, LZ6HC_optimal_price_bt }, // row 11 = 9   2.2: 16 -> 20 searches, H3 14 -> 12;  2.0: 1.7.1's -8
     { MAXD_LOG, MAXD_LOG+1, 23, 12,    32,  4,    64,  1, LZ6HC_optimal_price_bt }, // row 12 = -10  2.0: 1.7.1's -9
     { MAXD_LOG, MAXD_LOG+1, 23, 12,    48,  4,   128,  2, LZ6HC_optimal_price_bt }, // row 13 = -11  2.0: 1.7.1's -10
     { MAXD_LOG, MAXD_LOG+1, 23, 12,    64,  4,   128,  2, LZ6HC_optimal_price_bt }, // row 14 = -12  2.0: 1.7.1's -11

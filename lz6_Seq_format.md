@@ -8,6 +8,8 @@ As of **v1.7.0 this format is frozen**: every block that v1.6.11-pre or any late
 
 **v2.0.0 adds format 2** (block flags bit 5, described in *Format 2* below): lz6 2.0 writes it and decodes every block of both formats; a 1.x decoder does not read format 2 (a 2.0 frame carries version `10` in its FLG byte, which 1.x rejects with `ERROR_headerVersion_wrong`, so it fails cleanly instead of misreading the blocks). Format 1, as described in the sections before *Format 2*, stays frozen.
 
+**v2.2.0 adds adaptive blocks** (block flags bit 6, described in *Adaptive blocks* below), written by levels 14 and 15 only: a range-coded block for ratio at LZMA-class decoding speed. lz6 2.2 decodes every block of formats 1 and 2 and the adaptive block; lz6 2.0 and 2.1 do not read the adaptive block: a frame of levels 14-15 carries version `11` in its FLG byte, which they reject with `ERROR_headerVersion_wrong`, and a bare block fails their decoder (see the block header). Levels 1 to 13 write what 2.1 wrote.
+
 What the encoder writes for the same input is **not** part of the promise: levels are retuned between versions and builds of different pointer widths (32-bit and 64-bit) choose differently; any stream the format allows decodes.
 
 ## Limits
@@ -43,10 +45,11 @@ Notation:
 | bit 3 set | byte-plane block | see *Plane blocks* below |
 | bit 2 set | PRNG regeneration (tested before bit 0: here bits 0-1 are the byte shift, not the stored flag) | `[seed:2]`. After `srandom(seed)`, byte `i` of the output = `random() >> (8 * (flags & 3))` truncated to a byte, with `random()` glibc's TYPE_3 additive generator (the 310 outputs after seeding discarded). Written by the encoder for a block that matches such an output for a seed 0..65535 at a shift of 0, 8 or 16 bits, and decoded for any shift. |
 | bit 0 set | stored | `isize` raw bytes |
+| bit 6 set | adaptive block (since v2.2.0), tested after bit 0 and before the normal block | see *Adaptive blocks* below. lz6 writes the flags `0x60` |
 | bit 5 set | normal seq block, format 2 (since v2.0.0) | see *Format 2* below |
 | otherwise | normal seq block | the sections below, in order |
 
-The bits are tested in this order: bit 4, bit 3, bit 2, bit 0; a block that has none of them is a normal block, of format 2 if bit 5 is set. The first match decides, and the bits it does not use are ignored: bits 6 and 7 everywhere; bit 1 in a stored and in a normal block; bit 5 in every block that is not a normal one; in an x86-filtered block every bit but bit 4; in a plane block every bit but bits 0-1 (the stride). An encoder writes the ignored bits as 0.
+The bits are tested in this order: bit 4, bit 3, bit 2, bit 0, bit 6; a block that has none of them is a normal block, of format 2 if bit 5 is set. The first match decides, and the bits it does not use are ignored: bit 7 everywhere, bit 6 in the blocks tested before it (before v2.2.0 bit 6 was ignored everywhere); bit 1 in a stored and in a normal block; bit 5 in every block that is not a normal one; in an x86-filtered block every bit but bit 4; in a plane block every bit but bits 0-1 (the stride). An encoder writes the ignored bits as 0.
 
 A block is at least 5 bytes. The **empty block** is the stored block `[01][isize = 0]`, 5 bytes: it is what the encoder writes for an empty input, and `LZ6_decompress_seq` returns 0 for it, the same value it returns for a block it rejects (a caller that can meet empty blocks tells the two apart by the block itself). Every other block is at least 6 bytes.
 
@@ -160,7 +163,7 @@ There is no external dictionary: each block is self-contained.
 ```
 
 - `nr` is the 255-continuation `vlq` in both formats (also when the inner block is a format 2 block), with `1 <= nr <= isize / 65536 + 1`. The whole block is at least 19 bytes.
-- The **inner block** is a complete seq block of the *filtered* data (normal, plane or stored; never another x86 block) whose `isize` equals the outer one.
+- The **inner block** is a complete seq block of the *filtered* data (normal, plane, stored or, since v2.2.0, adaptive; never another x86 block) whose `isize` equals the outer one.
 - Each `(start, len)` is a byte range of the output (sorted, non-overlapping, `len >= 5`, inside `isize`). Two ranges may touch: the rule is `start >= start + len` of the range before.
 - To decode: decode the inner block, then apply the **inverse E8/E9 filter** in place to each range, with `now_pos = start`. The filter is the classic x86 branch converter of xz / 7-Zip (CALL/JMP rel32 <-> absolute, with its `prev_mask` state machine); it is a bijection on any byte string, and its state resets at the start of every range.
 - The encoder picks ranges from 64 KB chunks with a high density of E8/E9 opcodes followed by a 00/FF byte, and keeps one only if a level-1 trial of its first 512 KB is at least 0.5% smaller when filtered.
@@ -180,11 +183,53 @@ There is no external dictionary: each block is self-contained.
 | 1 | `[csize:4]` + a normal seq block (header included) |
 | 2 | `[csize:4]` + a Huffman stream (as literal mode 5, without `lit_count`) |
 
-- A lane of mode 1 holds a block whose `isize` is `isize/stride`, in the format its own flags say (bit 5; lz6 2.0 writes format 2 lanes). It is decoded as a normal, stored or PRNG block: bits 4 and 3 of its flags are not tested, so it cannot be an x86 or a plane block. Bytes of `csize` behind the block are ignored.
+- A lane of mode 1 holds a block whose `isize` is `isize/stride`, in the format its own flags say (bit 5; lz6 2.0 writes format 2 lanes). It is decoded as a normal, stored, PRNG or (since v2.2.0) adaptive block: bits 4 and 3 of its flags are not tested, so it cannot be an x86 or a plane block. Bytes of `csize` behind the block are ignored.
 - A lane of mode 2 is `[k:1][256 code lengths][total_bits:4][MSB-first bitstream]`, the **format 1** Huffman header, in every version and whatever the format of the blocks around it (the bit-packed header of format 2 is never used here). It holds `isize/stride` symbols and must fill `csize` exactly: `csize = 261 + ceil(total_bits / 8)`.
 - The lanes follow one another without padding; a lane that does not fit in the block fails it.
 
 **Delta lanes (v1.6.12-pre, a format extension).** Bit 7 of the lane mode byte flags a lane stored as **byte deltas**: bits 0-6 are the mode above (0, 1 or 2; any other value fails the block), and after the lane is decoded its bytes are summed back up in place: `b[0] = d[0]`, `b[j] = b[j-1] + d[j]` (mod 256), a prefix sum. Every stream that does not use the flag is unchanged and every v1.6.11-pre stream decodes; v1.6.11-pre's decoder rejects a lane mode with bit 7 set, so a stream with delta lanes needs v1.6.12-pre. The encoder tries deltas from level 2 up (v1.6.12-pre numbering), only when the deltas' order-0 entropy is at least 0.3 bit lower than the lane's, and keeps them when the lane comes out 3% smaller (a lane that was compressed already) or 20% smaller (a raw lane, which would turn a memcpy into an LZ decode). Effect: `mr` -5.7% at every level from 2, `x-ray` -2.2% at level 13, smooth 16-bit and 32-bit data (a random walk) -49% and -63%.
+
+## Adaptive blocks (v2.2.0)
+
+```
+[flags: 0x60][isize:4][props:1][stream]
+```
+
+Written by levels 14 and 15. The block is the matches and literals of the block coded with an adaptive binary range coder. **The stream is a raw LZMA stream** ("LZMA1", the coder of 7-Zip's and xz's `.lzma`, as described by `lzma-specification.txt` of the LZMA SDK, which is in the public domain) whose dictionary is the block itself: any LZMA decoder given `lc`, `lp`, `pb`, a dictionary of at least `isize` bytes and the unpacked size `isize` decodes it. The rest of this section states the coder in full.
+
+- `isize` is the size of the output, at least 1 (an adaptive block with `isize` 0 is rejected) and at most the caller's capacity.
+- `props` has bit 7 set: `props = 0x80 + lc + 5 lp + 25 pb`, with `lc + lp <= 4` and `pb <= 4` (anything else fails the block). Level 14 writes `lc = 3, lp = 0, pb = 2` (`props = 0xB5`); level 15 chooses `lc`, `lp` and `pb` per block (any valid value), so a decoder must accept every valid props byte. Bit 7 makes the byte an invalid `lit_mode`, so a decoder that does not know bit 6 (2.0, 2.1) rejects the block as a normal format 2 block instead of misreading it.
+- The block is self-contained: every probability is reset at its start, and matches reach only bytes of this block.
+
+**Range decoder.** State: `range` (32 bits) = `0xFFFFFFFF`, `code` (32 bits) = the first 5 stream bytes, big-endian (the first one is 0 in what lz6 writes; a decoder ignores it). Normalisation: whenever `range < 2^24`, `range <<= 8` and `code = (code << 8) | next byte`. A bit with probability `p` (11 bits: `p` is the chance of a 0 in units of 2^-11, every `p` starts at 1024): `bound = (range >> 11) * p`; if `code < bound` the bit is 0, `range = bound`, `p += (2048 - p) >> 5`; else the bit is 1, `code -= bound`, `range -= bound`, `p -= p >> 5`; then normalise. A *direct* bit: `range >>= 1`; the bit is 1 if `code >= range`, and then `code -= range`; then normalise. A stream that needs a byte past the end of the block fails it (the reference decoder reads it as 0 and rejects the block at the end). Bytes after what the decoder needs are ignored. Integers only: probabilities, coder and model are the same on every machine.
+
+**Bit trees.** A tree of `n` bits is `2^n` probabilities `t[1 .. 2^n - 1]`: start at `m = 1`, decode a bit `b` with `t[m]`, `m = 2m + b`, `n` times; the value is `m - 2^n`, most significant bit first. A *reverse* tree reads the same way and assembles the value least significant bit first.
+
+**Model** (all probabilities start at 1024):
+
+| probabilities | count | used for |
+|---|---|---|
+| `isMatch[state][posState]` | 12 x 16 | literal (0) or match (1) |
+| `isRep[state]`, `isRepG0`, `isRepG1`, `isRepG2` | 12 each | new offset or rep, which rep |
+| `isRep0Long[state][posState]` | 12 x 16 | rep0 of one byte (0) or with a length (1) |
+| `literal[ctx][0x300]` | `0x300 << (lc + lp)` | literals |
+| `slot[lenState][64]` | 4 x 64 | distance slots (6-bit trees) |
+| `spec[114]` | 114 | middle bits of distances of slots 4-13 |
+| `align[16]` | 16 | low 4 bits of distances of slots 14 and up (4-bit reverse tree) |
+| `matchLen`, `repLen` | 2 length coders | lengths (below) |
+
+`pos` is the number of bytes decoded so far in the block, `posState = pos & (2^pb - 1)`. `state` is 0..11 and starts at 0; `rep0..rep3` (distances) all start at 1. Each step decodes `isMatch[state][posState]`:
+
+- **0: literal.** `ctx = ((pos & (2^lp - 1)) << lc) + (prev >> (8 - lc))`, where `prev` is the byte before (0 at `pos` 0). If `state < 7`, the byte is an 8-bit tree over `literal[ctx]`. Else it is a *matched* literal, with `matchByte` = the byte `rep0` back: `sym = 1`, `offs = 0x100`; for each bit: `matchByte <<= 1`, `mbit = matchByte & offs`, decode `b` with `literal[ctx][offs + mbit + sym]`, `sym = 2 sym + b`, `offs &= b ? mbit : ~mbit`; until `sym >= 0x100`; the byte is `sym - 0x100`. Then `state = state < 4 ? 0 : state < 10 ? state - 3 : state - 6`.
+- **1, then `isRep[state]` 0: a match with a new distance.** `len` from `matchLen`; the slot is a 6-bit tree over `slot[min(len - 2, 3)]`. Slots 0-3 are the distance itself. Else `nb = (slot >> 1) - 1` and `dist = (2 | (slot & 1)) << nb`; slots 4-13 add a reverse tree of `nb` bits over `spec[dist - slot - 1 ...]` (tree index 1 is `spec[dist - slot]`); slots 14 and up add `nb - 4` direct bits (most significant first) shifted left by 4, then a 4-bit reverse tree over `align`. `dist` must be below `pos` (else the block fails; LZMA's end marker, `dist = 0xFFFFFFFF`, fails it too). `rep3 = rep2, rep2 = rep1, rep1 = rep0, rep0 = dist + 1`; `state = state < 7 ? 7 : 10`.
+- **1, then `isRep[state]` 1: a rep.** `isRepG0[state]` 0: `isRep0Long[state][posState]` 0 is one byte copied from `rep0` back, `state = state < 7 ? 9 : 11`, and the step ends; 1 is rep0 with a length. `isRepG0` 1: `isRepG1[state]` 0 takes `rep1`; 1 reads `isRepG2[state]`: 0 takes `rep2`, 1 takes `rep3`; the distance taken moves to `rep0` and the ones before it move down one place. `len` from `repLen`; `state = state < 7 ? 8 : 11`.
+- A match copies `len` bytes from `rep0` back (overlapping copies are byte by byte). `rep0` must be at most `pos`, and `len` at most the bytes left to `isize`, else the block fails.
+
+**Length coder** (`matchLen` and `repLen`, each with `choice`, `choice2`, `low[16][8]`, `mid[16][8]`, `high[256]`): `choice` 0: `len = 2 +` a 3-bit tree over `low[posState]`; else `choice2` 0: `len = 10 +` a 3-bit tree over `mid[posState]`; else `len = 18 +` an 8-bit tree over `high`. Lengths are 2 to 273.
+
+Decoding stops when `pos == isize`.
+
+What lz6 writes: one match of the parse longer than 273 bytes goes on as rep0 matches (never leaving a 1-byte tail); level 14 does not write one-byte reps or matches of 2 bytes, level 15 writes both, and lz6 does not write distances of 2^25 and more; the decoder accepts all of them. The parser prices are lz6's own (see NEWS v2.2.0).
 
 ## Decoder checks and tolerances
 
@@ -206,3 +251,4 @@ What the reference decoder (`LZ6_decompress_seq`) accepts or ignores beyond the 
 | LEB128 | Non-shortest forms are accepted; bits 4-6 of a fifth byte are dropped |
 | `vlq` | Stops quietly at the end of the input or at 2^30 |
 | empty block | Returns 0, as for an error |
+| adaptive blocks | The first stream byte is not checked (lz6 writes 0). The final coder state is not checked, and bytes behind the last one the decoder reads are ignored; needing a byte past the block fails it |

@@ -127,16 +127,32 @@ typedef int (*LZ6HC_seq_cb)(void* opaque, size_t lit_len, size_t match_len, size
 typedef struct LZ6HC_seqPrice_s {
     unsigned lit;
     unsigned rep0;
+    unsigned rep1, rep2;   /* the rep1 / rep2 symbols' own prices (levels 14-15: = rep0) */
     unsigned of[25 * 8];
     unsigned ll[LZ6HC_SP_LEN + 1];
     unsigned ml[LZ6HC_SP_LEN + 1];
+    /* optional: the cost of each literal by its position, as a running sum (litpre[i] = cost of the bytes
+     * litbase[0 .. i-1], 1/16 bit, modulo 2^32: only differences are used). NULL: every literal costs `lit`. */
+    const unsigned* litpre;
+    const unsigned char* litbase;
+    /* optional: one price per window of 2^tablog bytes from litbase (a match is priced by the window where its
+     * literal run ends); NULL: this one for the whole block */
+    const struct LZ6HC_seqPrice_s* tab;
+    unsigned tablog;
 } LZ6HC_seqPrice;
 void LZ6HC_setSeqPrice(void* state, const LZ6HC_seqPrice* sp);
+void LZ6HC_noXrep(void* state);   /* parse with the v2.1.0 rep handling (no extra rep candidates) */
+/* the optimal parsers' search (searchNum, sufficientLength, fullSearch) of a seq context: get, and set (the parses that only feed the
+ * refinement prices can search less than the last one) */
+void LZ6HC_getSeqSearch(const void* state, unsigned* sn, unsigned* suf, unsigned* fs);
+void LZ6HC_setSeqSearch(void* state, unsigned sn, unsigned suf, unsigned fs);
 /* 1 when seq level `level` runs the optimal (DP) parser */
 int LZ6HC_seqLevelIsOptimal(int level);
 /* compression level that makes LZ6_alloc_mem_HC_seq load the price
  * pre-parse parameters (LZ6HC_seqPreParameters) */
 #define LZ6HC_SEQ_PRE_LEVEL (-1)
+/* Seq codec: the parse rows of levels 14 and 15 (adaptive blocks), LZ6HC_SEQ_RC_ROW and the next. */
+#define LZ6HC_SEQ_RC_ROW 16
 /* 1 when seq level `level` uses the single-pass fast parser (lz6seq.c
  * fast1_parse); fills its hash log, hashed bytes and window log */
 int LZ6HC_seqFast1Params(int level, unsigned* hashLog, unsigned* hashBytes, unsigned* windowLog);

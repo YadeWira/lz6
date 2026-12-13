@@ -14,6 +14,7 @@
  *
  * Summary grammar (one line):
  *   stored isize=N | prng isize=N shift=S seed=X
+ *   rc isize=N lc=C lp=P pb=B lit=N match=N rep=N short=N   (an adaptive block, decoded to find its end)
  *   x86 isize=N nr=R { <block> }
  *   plane isize=N stride=S { lane ... } with a lane as raw | huf(k,nsym,maxlen) | blk{ <block> }, "+delta" appended
  *   fmt1|fmt2 isize=N lit=<lit> sc=N <tables>
@@ -380,7 +381,131 @@ static const char* const tname[3] = { "ll", "ml", "of" };
 
 static const uint8_t* walk(const uint8_t* b, const uint8_t* end, int depth, int ctx);
 
-/* a normal, stored or PRNG block (what a plane lane of mode 1 may hold) */
+/* ---- adaptive blocks (flags 0x60): a raw LZMA stream, decoded here from the specification to find where the
+ * block ends and to check it (the original is not compared: decchk does that) ---- */
+typedef struct { uint32_t range, code; const uint8_t* in; const uint8_t* end; int past; } rcd;
+static void rcd_norm(rcd* d) { if (d->range < (1u << 24)) { d->range <<= 8; d->code = (d->code << 8) | (d->in < d->end ? *d->in : (d->past = 1, 0u)); d->in++; } }
+static unsigned rcd_bit(rcd* d, uint16_t* p)
+{
+    const uint32_t bound = (d->range >> 11) * *p;
+    unsigned b;
+    if (d->code < bound) { d->range = bound; *p += (2048 - *p) >> 5; b = 0; }
+    else { d->code -= bound; d->range -= bound; *p -= *p >> 5; b = 1; }
+    rcd_norm(d);
+    return b;
+}
+static unsigned rcd_tree(rcd* d, uint16_t* t, int n) { unsigned m = 1; for (int i = 0; i < n; i++) m = 2 * m + rcd_bit(d, &t[m]); return m - (1u << n); }
+static unsigned rcd_rtree(rcd* d, uint16_t* t, int n) { unsigned m = 1, v = 0; for (int i = 0; i < n; i++) { const unsigned b = rcd_bit(d, &t[m]); m = 2 * m + b; v |= b << i; } return v; }
+typedef struct { uint16_t choice, choice2, low[16][8], mid[16][8], high[256]; } rcd_len;
+static unsigned rcd_length(rcd* d, rcd_len* c, unsigned ps)
+{
+    if (!rcd_bit(d, &c->choice)) return 2 + rcd_tree(d, c->low[ps], 3);
+    if (!rcd_bit(d, &c->choice2)) return 10 + rcd_tree(d, c->mid[ps], 3);
+    return 18 + rcd_tree(d, c->high, 8);
+}
+static const uint8_t* walk_adaptive(const uint8_t* b, const uint8_t* end, int depth, uint32_t isize)
+{
+    const uint8_t* p = b + 5;
+    if (p >= end) { fail(p, "props cut"); return NULL; }
+    const int pv = *p;
+    if (!(pv & 0x80)) { fail(p, "props without bit 7"); return NULL; }
+    const int lc = (pv & 0x7F) % 5, lp = (pv & 0x7F) / 5 % 5, pb = (pv & 0x7F) / 25;
+    if (pb > 4 || lc + lp > 4) { fail(p, "props out of range"); return NULL; }
+    if (isize == 0) { fail(b + 1, "adaptive block with isize 0"); return NULL; }
+    static struct {
+        uint16_t isMatch[12][16], isRep[12], g0[12], g1[12], g2[12], rep0Long[12][16], slot[4][64], spec[114], align[16];
+        rcd_len ml, rl;
+        uint16_t lit[0x300 << 4];
+    } M;
+    uint16_t* q = (uint16_t*)&M;
+    for (size_t i = 0; i < sizeof(M) / 2; i++) q[i] = 1024;
+    uint8_t* o = (uint8_t*)malloc(isize);
+    if (!o) { fail(p, "out of memory"); return NULL; }
+    rcd d = { 0xFFFFFFFFu, 0, p + 1, end, 0 };
+    for (int k = 0; k < 5; k++) { d.code = (d.code << 8) | (d.in < end ? *d.in : (d.past = 1, 0u)); d.in++; }
+    unsigned st = 0;
+    uint32_t r0 = 1, r1 = 1, r2 = 1, r3 = 1;
+    size_t pos = 0, nlit = 0, nmatch = 0, nrep = 0, nshort = 0, maxd = 0;
+    const char* err = NULL;
+    while (pos < isize && !err) {
+        const unsigned ps = (unsigned)pos & ((1u << pb) - 1);
+        if (!rcd_bit(&d, &M.isMatch[st][ps])) {
+            uint16_t* t = M.lit + 0x300 * ((((unsigned)pos & ((1u << lp) - 1)) << lc) + (pos ? o[pos - 1] >> (8 - lc) : 0));
+            unsigned sym = 1;
+            if (st < 7) while (sym < 0x100) sym = 2 * sym + rcd_bit(&d, &t[sym]);
+            else {
+                unsigned mb = o[pos - r0], offs = 0x100;
+                while (sym < 0x100) {
+                    mb <<= 1;
+                    const unsigned mbit = mb & offs, bit = rcd_bit(&d, &t[offs + mbit + sym]);
+                    sym = 2 * sym + bit;
+                    offs &= bit ? mbit : ~mbit;
+                }
+            }
+            o[pos++] = (uint8_t)sym;
+            nlit++;
+            st = st < 4 ? 0 : st < 10 ? st - 3 : st - 6;
+            continue;
+        }
+        unsigned len;
+        if (!rcd_bit(&d, &M.isRep[st])) {
+            len = rcd_length(&d, &M.ml, ps);
+            const unsigned sl = rcd_tree(&d, M.slot[len - 2 < 3 ? len - 2 : 3], 6);
+            uint32_t dist = sl;
+            if (sl >= 4) {
+                const unsigned nb = (sl >> 1) - 1;
+                dist = (2u | (sl & 1)) << nb;
+                if (sl < 14) dist += rcd_rtree(&d, M.spec + dist - sl - 1, (int)nb);
+                else {
+                    uint32_t v = 0;
+                    for (unsigned i = 0; i < nb - 4; i++) {
+                        d.range >>= 1;
+                        unsigned bit = 0;
+                        if (d.code >= d.range) { d.code -= d.range; bit = 1; }
+                        v = 2 * v + bit;
+                        rcd_norm(&d);
+                    }
+                    dist += (v << 4) + rcd_rtree(&d, M.align, 4);
+                }
+            }
+            if (dist >= pos) { err = "distance beyond the bytes decoded"; break; }
+            r3 = r2; r2 = r1; r1 = r0; r0 = dist + 1;
+            if (r0 > maxd) maxd = r0;
+            st = st < 7 ? 7 : 10;
+            nmatch++;
+        } else {
+            if (!rcd_bit(&d, &M.g0[st])) {
+                if (!rcd_bit(&d, &M.rep0Long[st][ps])) {
+                    if (r0 > pos) { err = "short rep beyond the bytes decoded"; break; }
+                    o[pos] = o[pos - r0]; pos++;
+                    st = st < 7 ? 9 : 11;
+                    nshort++;
+                    continue;
+                }
+            } else {
+                uint32_t x;
+                if (!rcd_bit(&d, &M.g1[st])) x = r1;
+                else { if (!rcd_bit(&d, &M.g2[st])) x = r2; else { x = r3; r3 = r2; } r2 = r1; }
+                r1 = r0; r0 = x;
+            }
+            len = rcd_length(&d, &M.rl, ps);
+            st = st < 7 ? 8 : 11;
+            nrep++;
+        }
+        if (r0 > pos) { err = "match beyond the bytes decoded"; break; }
+        if (len > isize - pos) { err = "match past isize"; break; }
+        for (unsigned k = 0; k < len; k++, pos++) o[pos] = o[pos - r0];
+    }
+    free(o);
+    if (!err && d.past) err = "the stream needs bytes past the end of the input";
+    if (err) { fail(d.in - 1, err); return NULL; }
+    say(depth, "adaptive block (flags %02x): isize %u, lc %d lp %d pb %d, %ld stream bytes: %zu literals, %zu matches "
+        "(largest distance %zu), %zu reps, %zu short reps", b[0], isize, lc, lp, pb, (long)(d.in - (p + 1)), nlit, nmatch, maxd, nrep, nshort);
+    sum("rc isize=%u lc=%d lp=%d pb=%d lit=%zu match=%zu rep=%zu short=%zu", isize, lc, lp, pb, nlit, nmatch, nrep, nshort);
+    return d.in;
+}
+
+/* a normal, stored, PRNG or adaptive block (what a plane lane of mode 1 may hold) */
 static const uint8_t* walk_plain(const uint8_t* b, const uint8_t* end, int depth)
 {
     const int flags = b[0];
@@ -399,6 +524,7 @@ static const uint8_t* walk_plain(const uint8_t* b, const uint8_t* end, int depth
         sum("stored isize=%u", isize);
         return p + isize;
     }
+    if (flags & 0x40) return walk_adaptive(b, end, depth, isize);
     const int v2 = (flags & 0x20) != 0;
     say(depth, "normal block, format %d (flags %02x): isize %u", v2 ? 2 : 1, flags, isize);
     sum("fmt%d isize=%u lit=", v2 ? 2 : 1, isize);
