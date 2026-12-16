@@ -6,6 +6,7 @@
  * whole lz6→entropy pipeline lives in the lz6 repo.
  */
 
+#define LZ6SEQ_INTERNAL_API   /* LZ6_compress_seq_internal */
 #include "lz6seq.h"
 #include "../lz6.h"
 #include "../lz6hc.h"
@@ -38,6 +39,19 @@
 #  define LZ6SEQ_STAGE_B_FAST_OK(seqno) ((seqno) % (LZ6SEQ_FORCE_SLOW_B) != 0)
 #else
 #  define LZ6SEQ_STAGE_B_FAST_OK(seqno) 1
+#endif
+
+/* Tuning and diagnostic hooks that read environment variables (LZ6_NO_SEQGUARD, LZ6_SEQ_VERBOSE, LZ6_TLOG_*, ...): for
+ * experiments only, compiled in only with -DLZ6_TUNING, so a normal build reads no environment variable. -DLZ6_SEQ_TUNING
+ * adds the finer hooks (LZ6_RC_*, LZ6_F1_*, LZ6_AD_*, ...) and implies LZ6_TUNING. With the macro and no variable set
+ * the output is the same as without it. */
+#if defined(LZ6_SEQ_TUNING) && !defined(LZ6_TUNING)
+#  define LZ6_TUNING
+#endif
+#ifdef LZ6_TUNING
+#  define SEQ_ENV_ON(name) (getenv(name) != NULL)
+#else
+#  define SEQ_ENV_ON(name) 0
 #endif
 
 /* encoder invariant checks: compiled in only with -DLZ6SEQ_DEBUG. They need the
@@ -402,17 +416,24 @@ typedef struct {
     uint8_t* lits;
     size_t lit_built;
     const uint8_t* src;
+    int nomem;          /* 1: collect_seq could not grow the arrays (the parse was abandoned for want of memory) */
 } seq_collector_t;
 
 static int collect_seq(void* opaque, size_t lit_len, size_t match_len, size_t offset) {
     seq_collector_t* s = (seq_collector_t*)opaque;
     if (s->n == s->cap) {
         size_t nc = s->cap ? s->cap * 2 : 4096;
-        int* nl = (int*)realloc(s->lit_lens, nc * sizeof(int));
-        int* nm = (int*)realloc(s->match_lens, nc * sizeof(int));
-        int* no = (int*)realloc(s->offsets, nc * sizeof(int));
-        if (!nl || !nm || !no) return 1;
-        s->lit_lens = nl; s->match_lens = nm; s->offsets = no;
+        /* each array is taken over as soon as it is reallocated: one that moved must not be freed again by the
+         * caller when a later one fails */
+        int* const nl = (int*)realloc(s->lit_lens, nc * sizeof(int));
+        if (!nl) { s->nomem = 1; return 1; }
+        s->lit_lens = nl;
+        int* const nm = (int*)realloc(s->match_lens, nc * sizeof(int));
+        if (!nm) { s->nomem = 1; return 1; }
+        s->match_lens = nm;
+        int* const no = (int*)realloc(s->offsets, nc * sizeof(int));
+        if (!no) { s->nomem = 1; return 1; }
+        s->offsets = no;
         s->cap = nc;
     }
     s->lit_lens[s->n] = (int)lit_len;
@@ -1581,7 +1602,7 @@ static int rc_price_build(const seq_collector_t* sc, const uint8_t* src, size_t 
     c.litpre = litpre;
     rc_winctx_t w;
     memset(&w, 0, sizeof(w));
-    LZ6HC_seqPrice* const tab = (LZ6HC_seqPrice*)sp->tab;
+    LZ6HC_seqPrice* const tab = (LZ6HC_seqPrice*)(uintptr_t)sp->tab;   /* the caller's own array: const only for the parser */
     if (tab) {
         w.pr = pr; w.tab = tab; w.wl = sp->tablog; w.nw = (n >> sp->tablog) + 1;
         c.win = rc_win_hook; c.user = &w; c.wnext = (size_t)1 << w.wl;
@@ -2763,8 +2784,10 @@ typedef struct {
     int rc;          /* adaptive blocks (LZ6SEQ_BLOCK_RC): 1 = level 14, 2 = level 15 (codes with both prices below and
                       * keeps the smaller), 3 = one of those two: more refinement passes */
     int rcprice;     /* adaptive blocks: 0 = literal prices by window + symbol statistics, 1 = prices from the adaptive model */
+    int* nomem;      /* not NULL: set to 1 where an allocation failure makes the encoder give up (see LZ6_compress_seq_internal) */
 } seq_opt_t;
 #define SEQ_LIT_OK(o, mode) (((o)->lits >> (mode)) & 1u)
+#define SEQ_NOMEM(o) do { if ((o)->nomem) *(o)->nomem = 1; } while (0)
 
 /* One literal section: [mode][count:vlq] and the mode's payload. Returns its size, or LITSEC_ERR.
  * A mode that opt does not allow is not built, so the choice at the end is among the allowed ones (raw always is). */
@@ -2780,7 +2803,7 @@ static size_t lit_section_encode(const uint8_t* lits, int lit_count, int level, 
         size_t lit_cap = (size_t)lit_count * 2 + 4096;  /* fse_encode writes backwards; needs ~1.5n */
         uint8_t* lit_buf = (uint8_t*)malloc(lit_cap);
         uint8_t* huf_buf = (uint8_t*)malloc(lit_cap);
-        if (!lit_buf || !huf_buf) { free(lit_buf); free(huf_buf); return LITSEC_ERR; }
+        if (!lit_buf || !huf_buf) { free(lit_buf); free(huf_buf); SEQ_NOMEM(opt); return LITSEC_ERR; }
         /* huffman first: cheap encode, fast table decode. FSE is only
          * tried when huffman fails (pathological tree) — its encode is
          * ~2x more expensive, so skipping it when huffman works is a
@@ -2816,7 +2839,7 @@ static size_t lit_section_encode(const uint8_t* lits, int lit_count, int level, 
         const int try_o0 = SEQ_LIT_OK(opt, 1) && (hsz == 0 || (hlim && level >= 4 && !fast_lits));
         if (try_o0 || (lit_count >= 65536 && level >= 4 && !fast_lits)) {
             lit_syms = (unsigned*)malloc((size_t)lit_count * sizeof(unsigned));
-            if (!lit_syms) { free(lit_buf); free(huf_buf); return LITSEC_ERR; }
+            if (!lit_syms) { free(lit_buf); free(huf_buf); SEQ_NOMEM(opt); return LITSEC_ERR; }
             for (int i = 0; i < lit_count; i++) lit_syms[i] = lits[i];
         }
         /* FSE vs Huffman: huffman's encode is ~2x cheaper and its decode
@@ -2879,7 +2902,7 @@ static size_t lit_section_encode(const uint8_t* lits, int lit_count, int level, 
             }
             /* order-1 pays off when it cuts entropy > 10% (text corpora
              * measure 0.79-0.86 H1/H0; binary stays ~1.0) */
-            if (getenv("LZ6_SEQ_VERBOSE"))
+            if (SEQ_ENV_ON("LZ6_SEQ_VERBOSE"))
                 fprintf(stderr, "seq: lit gate h0=%.3f h1=%.3f ratio=%.3f lit_count=%d\n",
                         h0, h1, h0 ? h1 / h0 : 1.0, lit_count);
             if (h1 < h0 * 0.90 && SEQ_LIT_OK(opt, 6)) {
@@ -3021,7 +3044,7 @@ static size_t lit_section_encode(const uint8_t* lits, int lit_count, int level, 
                 }
             }
         }
-        if (getenv("LZ6_SEQ_VERBOSE"))
+        if (SEQ_ENV_ON("LZ6_SEQ_VERBOSE"))
             fprintf(stderr, "seq: lit compete hsz=%zu lit_sz=%zu ctx_sz=%zu (mode16=%d) lit_count=%d\n",
                     hsz, lit_sz, ctx_sz, ctx_mode16, lit_count);
         /* the 257-byte header goes out bit-packed: compare the modes on that size */
@@ -3142,7 +3165,7 @@ static size_t compress_normal_x(const char* src, size_t srcSize,
     memset(&sc, 0, sizeof(sc));
     sc.src = (const uint8_t*)src;
     sc.lits = (uint8_t*)malloc(srcSize + 65536);
-    if (!sc.lits) return 0;
+    if (!sc.lits) { SEQ_NOMEM(opt); return 0; }
 
     /* optimal levels (11-15): price the optimal parse with what the seq
      * coder will charge (symbol statistics) instead of codeword bytes. The
@@ -3152,7 +3175,7 @@ static size_t compress_normal_x(const char* src, size_t srcSize,
      * extra re-parses refine them. */
     LZ6HC_seqPrice* sp = NULL;
     int rc = 0;
-    if (LZ6HC_seqLevelIsOptimal(level) && !getenv("LZ6_NO_SEQPRICE"))
+    if (LZ6HC_seqLevelIsOptimal(level) && !SEQ_ENV_ON("LZ6_NO_SEQPRICE"))
         sp = (LZ6HC_seqPrice*)malloc(sizeof(LZ6HC_seqPrice));
     /* levels 14-15: literal prices by position (litpre), and with rcprice the rest from the adaptive model too, per
      * window of 2^RC_PRICE_WIN bytes (sptab) */
@@ -3196,7 +3219,10 @@ static size_t compress_normal_x(const char* src, size_t srcSize,
     if (sp) {
         /* the pre-parse has its own parameter row; LZ6_SEQPRICE_PRE=L uses
          * level L instead (experiments), 0 disables it */
-        int pre = getenv("LZ6_SEQPRICE_PRE") ? atoi(getenv("LZ6_SEQPRICE_PRE")) : LZ6HC_SEQ_PRE_LEVEL;
+        int pre = LZ6HC_SEQ_PRE_LEVEL;
+#ifdef LZ6_TUNING
+        if (getenv("LZ6_SEQPRICE_PRE")) pre = atoi(getenv("LZ6_SEQPRICE_PRE"));
+#endif
         int ok = 0;
         if (pre != 0) {
             void* hp = malloc(state_sz);
@@ -3240,14 +3266,15 @@ static size_t compress_normal_x(const char* src, size_t srcSize,
             if (getenv("LZ6_F1_REP")) rep3 = (unsigned)atoi(getenv("LZ6_F1_REP"));
             if (getenv("LZ6_F1_INS")) insp = (unsigned)atoi(getenv("LZ6_F1_INS"));
 #endif
-            if (fast1_parse(&sc, (const uint8_t*)src, srcSize, h, m, w, ways, rep3, insp)) {
+            if (fast1_parse(&sc, (const uint8_t*)src, srcSize, h, m, w, ways, rep3, insp)) {   /* fails only without memory */
+                SEQ_NOMEM(opt);
                 free(sc.lits); free(sc.lit_lens); free(sc.match_lens); free(sc.offsets); return 0;
             }
             goto parsed;
         }
     }
     void* hc = malloc(state_sz);
-    if (!hc) { free(sp); free(litpre); free(sptab); free(sc.lits); free(sc.lit_lens); free(sc.match_lens); free(sc.offsets); return 0; }
+    if (!hc) { SEQ_NOMEM(opt); free(sp); free(litpre); free(sptab); free(sc.lits); free(sc.lit_lens); free(sc.match_lens); free(sc.offsets); return 0; }
     memset(hc, 0, state_sz);
     int prow = level;   /* levels 14-15: their parse rows */
     if (opt->rc) {
@@ -3257,6 +3284,7 @@ static size_t compress_normal_x(const char* src, size_t srcSize,
 #endif
     }
     if (!LZ6_alloc_mem_HC_seq((LZ6HC_Data_Structure*)hc, prow, srcSize)) {
+        SEQ_NOMEM(opt);
         free(hc); free(sp); free(litpre); free(sptab); free(sc.lits); free(sc.lit_lens); free(sc.match_lens); free(sc.offsets);
         return 0;   /* alloc returns 1 on success */
     }
@@ -3276,7 +3304,9 @@ static size_t compress_normal_x(const char* src, size_t srcSize,
     if (sp) {
         passes = seq_refine_passes[level < 1 ? 1 : level > LZ6HC_MAX_CLEVEL ? LZ6HC_MAX_CLEVEL : level];
         if (opt->rc) passes = opt->rc == 1 ? 2 : 4;
+#ifdef LZ6_TUNING
         if (getenv("LZ6_SEQPRICE_PASSES")) passes = atoi(getenv("LZ6_SEQPRICE_PASSES"));
+#endif
         LZ6HC_getSeqSearch(hc, &fsn, &fsuf, &ffs);
         psn = fsn; psuf = fsuf; pfs = ffs;
         /* levels 12-13 (rows 14-15): the parses before the last one price it and compete with it (keep_ebits).
@@ -3353,8 +3383,8 @@ static size_t compress_normal_x(const char* src, size_t srcSize,
     }
     LZ6_free_mem_HC(hc);   /* free internal hash tables (64MB with max hashLog) */
     free(hc);              /* free the state struct itself */
-    if (rc) { free(sc.lits); free(sc.lit_lens); free(sc.match_lens); free(sc.offsets); return 0; }
-    if (level >= 3 && !getenv("LZ6_NO_SEQGUARD")) seq_guard(&sc, src, srcSize);
+    if (rc) { if (sc.nomem) SEQ_NOMEM(opt); free(sc.lits); free(sc.lit_lens); free(sc.match_lens); free(sc.offsets); return 0; }
+    if (level >= 3 && !SEQ_ENV_ON("LZ6_NO_SEQGUARD")) seq_guard(&sc, src, srcSize);
     fill_literals(&sc);
 parsed:;
     if (seq_over_limits(&sc)) {   /* rare: see seq_fit_limits */
@@ -3396,7 +3426,7 @@ parsed:;
     size_t blk_cap = srcSize + (srcSize >> 1) + 65536;
     if (blk_cap < 64) blk_cap = 64;
     uint8_t* blk = (uint8_t*)malloc(blk_cap);
-    if (!blk) { free(rcblk); free(sc.lits); free(sc.lit_lens); free(sc.match_lens); free(sc.offsets); return 0; }
+    if (!blk) { SEQ_NOMEM(opt); free(rcblk); free(sc.lits); free(sc.lit_lens); free(sc.match_lens); free(sc.offsets); return 0; }
     uint8_t* p = blk;
     uint8_t* out = (uint8_t*)dst;
     uint8_t* out_end = out + dstCap;
@@ -3417,7 +3447,7 @@ parsed:;
         /* restricted: epochs need mode 8, and a mode whose size the split estimates (order-0: Huffman or rANS). With
          * raw sections only, or order-1 ones alone, the cuts would be paid for nothing (and below level 4 nothing
          * compares them with the single section). */
-        const int no_ep = getenv("LZ6_NO_EPOCHS") != NULL || !SEQ_LIT_OK(opt, LIT_EPOCHS) ||
+        const int no_ep = SEQ_ENV_ON("LZ6_NO_EPOCHS") || !SEQ_LIT_OK(opt, LIT_EPOCHS) ||
                           !(SEQ_LIT_OK(opt, 1) || SEQ_LIT_OK(opt, 5) || SEQ_LIT_OK(opt, 7));
         const size_t cap = blk_cap - (size_t)(p - blk);
         size_t ls = LITSEC_ERR;
@@ -3450,6 +3480,7 @@ parsed:;
     unsigned* of_syms = (unsigned*)malloc(((size_t)sc_cnt + 1) * sizeof(unsigned));
     tans_ctable* cts = (tans_ctable*)malloc(3 * sizeof(tans_ctable));
     if (!ll_syms || !ml_syms || !of_syms || !cts) {
+        SEQ_NOMEM(opt);
         free(ll_syms); free(ml_syms); free(of_syms); free(cts);
         free(rcblk); free(sc.lits); free(sc.lit_lens); free(sc.match_lens); free(sc.offsets);
         return 0;
@@ -3493,25 +3524,31 @@ parsed:;
     size_t sz_tabs = 0, sz_bits = 0;
     seq_epoch_t* ep = NULL;
     if (sc_cnt > 0) {
+#ifdef LZ6_TUNING
         const char* envn[3] = { "LZ6_TLOG_LL", "LZ6_TLOG_ML", "LZ6_TLOG_OF" };
+#endif
         static const int deflog[3] = { 10, 10, 11 };   /* 8-byte decode entries: 32KB of tables, L1-resident */
         unsigned* syms[3] = { ll_syms, ml_syms, of_syms };
         int lgs[3];
         for (int t = 0; t < 3; t++) {
             int lg = deflog[t];
-            const char* ev = getenv(envn[t]);
-            if (ev) lg = atoi(ev);
+#ifdef LZ6_TUNING
+            {
+                const char* ev = getenv(envn[t]);
+                if (ev) lg = atoi(ev);
+            }
+#endif
             if (lg < TANS_MIN_LOG) lg = TANS_MIN_LOG;
             if (lg > TANS_MAX_LOG) lg = TANS_MAX_LOG;
             lgs[t] = lg;
         }
         int cuts[EPOCH_MAX];
         int ncut = 0;
-        if (!getenv("LZ6_NO_EPOCHS"))
+        if (!SEQ_ENV_ON("LZ6_NO_EPOCHS"))
             ncut = seq_epoch_cuts(syms, lgs, sc_cnt, cuts, level != 3);
         const int ne = ncut + 1;
         ep = (seq_epoch_t*)malloc((size_t)ne * sizeof(seq_epoch_t));
-        if (!ep) goto oom;
+        if (!ep) { SEQ_NOMEM(opt); goto oom; }
         p += wvar(p, ne);
         for (int e = 0; e < ne; e++) {
             ep[e].a = e ? cuts[e - 1] : 0;
@@ -3527,7 +3564,7 @@ parsed:;
                 for (int v = epoch_alpha[t]; v >= 0; v--) if (cnt[v]) { ms = v; break; }
                 /* a small epoch can do better with a coarser table: its header shrinks more than its symbols grow */
                 int lg = lgs[t];
-                if (!getenv("LZ6_FIXED_TLOG")) {
+                if (!SEQ_ENV_ON("LZ6_FIXED_TLOG")) {
                     ebits_t best = epoch_table_bits(cnt, epoch_alpha[t], lg);
                     for (int l = lgs[t] - 1; l >= lgs[t] - 3 && l >= TANS_MIN_LOG; l--) {
                         const ebits_t b = epoch_table_bits(cnt, epoch_alpha[t], l);
@@ -3536,7 +3573,7 @@ parsed:;
                 }
                 /* the previous epoch's table, when it codes this epoch about as well: one byte instead of the
                  * header, and the decoder keeps the table it has (no rebuild) */
-                if (e > 0 && ms <= ep[e - 1].ms[t] && !getenv("LZ6_NO_TABLE_REPEAT")) {
+                if (e > 0 && ms <= ep[e - 1].ms[t] && !SEQ_ENV_ON("LZ6_NO_TABLE_REPEAT")) {
                     const uint16_t* pn = ep[e - 1].norm[t];
                     const int pl = ep[e - 1].lg[t];
                     ebits_t rb = EB(8);
@@ -3612,7 +3649,7 @@ parsed:;
     }
 
     size_t blk_len = (size_t)(p - blk);
-    if (getenv("LZ6_SEQ_STATS")) {
+    if (SEQ_ENV_ON("LZ6_SEQ_STATS")) {
         /* match-length histogram: 4-7, 8-11, 12-15, 16-23, 24-31, 32-63, 64-127, 128+ */
         size_t mh[8] = {0};
         size_t ofsum = 0;
@@ -3915,8 +3952,8 @@ static size_t plane_encode(const uint8_t* src, size_t srcSize,
     /* from row 4 (level 2) up: below it the lanes are coded with the fast parser, whose delta lanes carry more sequences
      * (mr: +11..17% decode cycles at levels -1 and 1; from level 2 it decodes 11% faster as well as smaller) */
     /* restricted: without LZ6SEQ_BLOCK_PLANE_DELTA no lane is tried as deltas, and the test hook below is off with it */
-    const int delta_ok = level >= 4 && (opt->blocks & LZ6SEQ_BLOCK_PLANE_DELTA) && getenv("LZ6_NO_PLANEDELTA") == NULL;
-    const int delta_force = delta_ok && getenv("LZ6_PLANEDELTA_FORCE") != NULL;
+    const int delta_ok = level >= 4 && (opt->blocks & LZ6SEQ_BLOCK_PLANE_DELTA) && !SEQ_ENV_ON("LZ6_NO_PLANEDELTA");
+    const int delta_force = delta_ok && SEQ_ENV_ON("LZ6_PLANEDELTA_FORCE");
     for (int i = 0; i < stride; i++) {
         for (size_t j = 0; j < plane_size; j++) plane_buf[j] = src[j * (size_t)stride + (size_t)i];
         uint8_t* payload = NULL;
@@ -4257,7 +4294,7 @@ static size_t compress_seq_core(const char* src, size_t srcSize,
     }
     if (plane_len > 0 && plane_len <= dstCap && plane_decisive &&
         plane_len * 5 <= srcSize * 4) {
-        if (getenv("LZ6_SEQ_VERBOSE"))
+        if (SEQ_ENV_ON("LZ6_SEQ_VERBOSE"))
             fprintf(stderr, "seq: PLANE-DECISIVE len=%zu (src=%zu)\n", plane_len, (size_t)srcSize);
         memcpy(dst, plane_buf, plane_len);
         free(plane_buf);
@@ -4265,7 +4302,7 @@ static size_t compress_seq_core(const char* src, size_t srcSize,
     }
 
     size_t normal_len = compress_normal(src, srcSize, dst, dstCap, level, opt);
-    if (getenv("LZ6_SEQ_VERBOSE"))
+    if (SEQ_ENV_ON("LZ6_SEQ_VERBOSE"))
         fprintf(stderr, "seq: plane=%zu normal=%zu -> %s\n", plane_len, normal_len,
                 (plane_len && plane_len < normal_len) ? "PLANE" : "NORMAL");
     if (plane_len > 0 && plane_len <= dstCap &&
@@ -5040,15 +5077,16 @@ static int seq_row(int level)
 }
 
 /* The restricted encoder: see lz6seq.h. The masks become a seq_opt_t on this stack and every function below reads it
- * through a const pointer; the bits that have no meaning are dropped here. */
-size_t LZ6_compress_seq_opt(const char* src, size_t srcSize,
-                            char* dst, size_t dstCap, int level,
-                            unsigned blockMask, unsigned litMask) {
+ * through a const pointer; the bits that have no meaning are dropped here. nomem: see seq_opt_t (NULL: not asked). */
+static size_t compress_seq_opt(const char* src, size_t srcSize,
+                               char* dst, size_t dstCap, int level,
+                               unsigned blockMask, unsigned litMask, int* nomem) {
     seq_opt_t o;
     o.blocks = blockMask & LZ6SEQ_BLOCK_ALL;
     o.lits = litMask & LZ6SEQ_LIT_ALL;
     o.rc = level >= 14 && (o.blocks & LZ6SEQ_BLOCK_RC) ? (level >= 15 ? 2 : 1) : 0;
     o.rcprice = 0;
+    o.nomem = nomem;
     const seq_opt_t* const opt = &o;
     level = seq_row(level);
     if (!code_tabs_ready) code_tabs_init();   /* the BCJ trial below runs the encoder before compress_seq_core would build them */
@@ -5086,9 +5124,23 @@ size_t LZ6_compress_seq_opt(const char* src, size_t srcSize,
     return compress_seq_core(src, srcSize, dst, dstCap, level, opt);
 }
 
+size_t LZ6_compress_seq_opt(const char* src, size_t srcSize,
+                            char* dst, size_t dstCap, int level,
+                            unsigned blockMask, unsigned litMask) {
+    return compress_seq_opt(src, srcSize, dst, dstCap, level, blockMask, litMask, NULL);
+}
+
 size_t LZ6_compress_seq(const char* src, size_t srcSize,
                         char* dst, size_t dstCap, int level) {
-    return LZ6_compress_seq_opt(src, srcSize, dst, dstCap, level, LZ6SEQ_BLOCK_ALL, LZ6SEQ_LIT_ALL);
+    return compress_seq_opt(src, srcSize, dst, dstCap, level, LZ6SEQ_BLOCK_ALL, LZ6SEQ_LIT_ALL, NULL);
+}
+
+/* internal (lz6seq.h): LZ6_compress_seq, with the 0 that comes from an allocation failure told apart */
+size_t LZ6_compress_seq_internal(const char* src, size_t srcSize,
+                                 char* dst, size_t dstCap, int level) {
+    int nomem = 0;
+    const size_t r = compress_seq_opt(src, srcSize, dst, dstCap, level, LZ6SEQ_BLOCK_ALL, LZ6SEQ_LIT_ALL, &nomem);
+    return r == 0 && nomem ? LZ6SEQ_ERROR_MEMORY : r;
 }
 
 /* flag 0x10: x86-filtered block, see x86_bcj */

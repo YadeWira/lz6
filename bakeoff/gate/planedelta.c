@@ -6,8 +6,9 @@
  * source into an exact-size destination, the forced stream must carry the delta bit on every lane (the walk of the lane headers checks it) and the
  * normal one must use deltas on at least one lane and be at least 20% smaller than the one without (a random walk: it is 40-60%). Then 4000 mutants of each forced stream (bit flips, byte runs, truncation) are decoded
  * from exact-size copies: no crash, no ASAN report.
+ * The two variables are tuning hooks: the library reads them only when built with -DLZ6_TUNING (seqgate.sh does that for this test).
  * Build with ASAN/UBSan like the other gate tests:
- *   cc -O1 -g -fsanitize=address,undefined -I. -Ilib -Ilib/entropy bakeoff/gate/planedelta.c lib/lz6.c lib/lz6hc.c \
+ *   cc -O1 -g -fsanitize=address,undefined -DLZ6_TUNING -I. -Ilib -Ilib/entropy bakeoff/gate/planedelta.c lib/lz6.c lib/lz6hc.c \
  *      lib/entropy/lz6seq.c lib/entropy/lz6fse.c lib/entropy/lz6huf.c -lm -o planedelta && ./planedelta */
 #include <stdio.h>
 #include <stdlib.h>

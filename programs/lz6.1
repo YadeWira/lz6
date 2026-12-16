@@ -206,9 +206,12 @@ the blocks are at most 16 MB: 6 and 7 become 5.
 .B \-T#
  worker threads (default : 1; 0 = one per CPU core).
  Compression uses them for the seq engine (\-1 to \-15 and \-\-fast) and for
-.B --hc
-(which starts fewer threads when they would need more than half the physical memory: about 40 MB per thread
-at levels 1-7 up to 180 MB at 13-15 with 16 MB blocks, plus two blocks); with
+.BR --hc ,
+and starts fewer threads than asked when they would need more than half the physical memory (1.5 GB in a
+32-bit build; \-v says so). If the seq engine still cannot allocate its memory for a block, the block is stored
+uncompressed and a warning says so (the file is valid, only larger). A thread takes about two blocks plus the compressor's memory: with 16 MB blocks
+about 110-125 MB with \-\-fast and at levels 1-6, 265 MB at 7-11 and 14, 290 MB at 12-13 and 320 MB at 15,
+and about 40 MB at \-\-hc levels 1-7 up to 180 MB at 13-15. With
 .B --hc1
 or
 .B -0

@@ -537,11 +537,47 @@ static unsigned long long LZ6IO_hc2ContextMemory(int level, size_t blockSize)
     return m;
 }
 
-/* hc v2 threads: each one holds a context and about two blocks in flight (input and output). Keep all of them under
- * half the physical memory (a 32-bit process: under 1.5 GB of address space). */
-static int LZ6IO_hc2CapThreads(int t, int level, size_t blockSize)
+/* seq engine (the default codec): memory of one compression context for blocks of blockSize bytes at a level, in bytes:
+ * the peak heap of one LZ6_compress_seq call as the frame makes it. Measured (2.2.0) with a malloc counter for every level
+ * and block size, the largest of two slices of Silesia (and 20 copies of xml up to 16 MiB): for 16 MiB blocks 110-125 MiB
+ * at levels -2..6, 264 MiB at 7-11 and 14, 288 MiB at 12-13 and 316 MiB at 15; for 256 MiB blocks 1.3-1.9 GiB at -2..13,
+ * 2.2 GiB at 14 and 2.5 GiB at 15. The table holds those peaks plus 20% and 2 MiB, in MiB, by level and block size id
+ * (-B1 .. -B7); levels 7-11 and 12-13 take the largest of their group (they share their tables, and the parse arrays grow
+ * by doubling, so the peak moves with the data). A 32-bit build needs the same or less. */
+static unsigned long long LZ6IO_seqContextMemory(int level, size_t blockSize)
 {
-    unsigned long long const perThread = LZ6IO_hc2ContextMemory(level, blockSize) + 4 * (unsigned long long)blockSize;
+    static const unsigned short mb[17][7] = {   /* rows: levels -2, -1, 1 .. 15; columns: 64 KB, 256 KB, 1, 4, 16, 64, 256 MB */
+        {    2,    4,   11,   37,  133,  513, 2303 },   /*  -2 */
+        {    2,    5,   11,   38,  137,  531, 1768 },   /*  -1 */
+        {    2,    4,   11,   39,  139,  400, 1616 },   /*   1 */
+        {    2,    4,   11,   39,  151,  412, 1659 },   /*   2 */
+        {    2,    4,   11,   39,  151,  415, 1648 },   /*   3 */
+        {    2,    4,   11,   39,  151,  410, 1618 },   /*   4 */
+        {    2,    4,   11,   39,  151,  444, 1618 },   /*   5 */
+        {    3,    4,   10,   35,  152,  478, 1913 },   /*   6 */
+        {   41,   44,   58,  110,  319,  847, 1962 },   /*   7 */
+        {   41,   44,   58,  110,  319,  847, 1962 },   /*   8 */
+        {   41,   44,   58,  110,  319,  847, 1962 },   /*   9 */
+        {   41,   44,   58,  110,  319,  847, 1962 },   /*  10 */
+        {   41,   44,   58,  110,  319,  847, 1962 },   /*  11 */
+        {   41,   45,   59,  117,  347,  962, 1884 },   /*  12 */
+        {   41,   45,   59,  117,  347,  962, 1884 },   /*  13 */
+        {   41,   44,   57,  110,  319,  847, 2652 },   /*  14 */
+        {   80,   83,   97,  154,  381,  982, 3078 },   /*  15 */
+    };
+    int id = 1;
+    while (id < 7 && ((size_t)1 << (14 + 2 * id)) < blockSize) id++;
+    if (level < -2) level = -2;
+    if (level > 15) level = 15;
+    if (level == 0) level = 7;   /* the library's default */
+    return (unsigned long long)mb[level < 0 ? level + 2 : level + 1][id - 1] << 20;
+}
+
+/* The threads of a codec: each one holds a context and about two blocks in flight (input and output). Keep all of them
+ * under half the physical memory (a 32-bit process: under 1.5 GB of address space). */
+static int LZ6IO_capThreadsByMemory(int t, unsigned long long context, size_t blockSize, const char* what, int level)
+{
+    unsigned long long const perThread = context + 4 * (unsigned long long)blockSize;
     unsigned long long budget = mt_physical_memory() / 2;
     int cap;
     if (sizeof(void*) <= 4 && (budget == 0 || budget > (3ULL << 29))) budget = 3ULL << 29;
@@ -549,10 +585,20 @@ static int LZ6IO_hc2CapThreads(int t, int level, size_t blockSize)
     cap = (int)(budget / perThread > 64 ? 64 : budget / perThread);
     if (cap < 1) cap = 1;
     if (t > cap) {
-        DISPLAYLEVEL(3, "Note : --hc level %i uses about %u MB per thread: %i threads instead of %i\n", level, (unsigned)(perThread >> 20), cap, t);
+        DISPLAYLEVEL(3, "Note : %s %i uses about %u MB per thread: %i threads instead of %i\n", what, level, (unsigned)(perThread >> 20), cap, t);
         t = cap;
     }
     return t;
+}
+
+static int LZ6IO_hc2CapThreads(int t, int level, size_t blockSize)
+{
+    return LZ6IO_capThreadsByMemory(t, LZ6IO_hc2ContextMemory(level, blockSize), blockSize, "--hc level", level);
+}
+
+static int LZ6IO_seqCapThreads(int t, int level, size_t blockSize)
+{
+    return LZ6IO_capThreadsByMemory(t, LZ6IO_seqContextMemory(level, blockSize), blockSize, "level", level);
 }
 
 /* Where finished blocks go. Single thread: compressUpdate + fwrite, as ever.
@@ -744,6 +790,7 @@ static int LZ6IO_compressFilename_extRess(cRess_t ress, const char* srcFileName,
             int nThreads = (g_blockIndependence && (g_blockCodec == 1 || g_blockCodec == 2) && g_nbThreads != 1)
                          ? LZ6IO_effectiveThreads(LZ6IO_GetFileSize(srcFileName), blockSize) : 1;
             if (g_blockCodec == 2 && nThreads > 1) nThreads = LZ6IO_hc2CapThreads(nThreads, compressionLevel, blockSize);
+            if (g_blockCodec == 1 && nThreads > 1) nThreads = LZ6IO_seqCapThreads(nThreads, compressionLevel, blockSize);
             if (nThreads > 1 && !LZ6IO_sinkStartThreads(&sink, nThreads, &prefs))
                 DISPLAYLEVEL(2, "Warning : cannot start worker threads, compressing on one thread\n");
         }
@@ -755,7 +802,9 @@ static int LZ6IO_compressFilename_extRess(cRess_t ress, const char* srcFileName,
              * closed when a window's byte-entropy diverges from the open
              * segment's profile (or the max block size is reached) */
             size_t minSeg = (size_t)4 MB < (size_t)blockSize ? (size_t)4 MB : blockSize;
+#ifdef LZ6_TUNING   /* experiment knobs: a normal build reads no environment variable */
             if (getenv("LZ6_SEG_MINSEG")) minSeg = (size_t)(atof(getenv("LZ6_SEG_MINSEG")) * 1048576.0);
+#endif
             unsigned char* const segBuf = (unsigned char*)srcBuffer;
             double threshold = 1.0;    /* H0 cut: |wH0 - sH0|. An H1
                                           (order-1) signal was tried and
@@ -763,7 +812,9 @@ static int LZ6IO_compressFilename_extRess(cRess_t ress, const char* srcFileName,
                                           within mozilla as much as across
                                           file boundaries, so the spurious
                                           cuts cost more than the catches */
+#ifdef LZ6_TUNING
             if (getenv("LZ6_SEG_THRESHOLD")) threshold = atof(getenv("LZ6_SEG_THRESHOLD"));
+#endif
             unsigned s_hist[256] = {0}, w_hist[256];
             double s_H = 0.0; int s_has = 0;
             size_t segLen = readSize;
@@ -861,6 +912,17 @@ static int LZ6IO_compressFilename_extRess(cRess_t ress, const char* srcFileName,
 
         /* all blocks out, in order, before the end mark */
         LZ6IO_sinkFlush(&sink);
+        {   /* blocks the seq encoder stored because it could not allocate its memory: the file is valid but larger */
+            unsigned nomem = LZ6F_compressNoMemBlocks(ctx);
+            int i;
+            for (i = 0; i < sink.nWorkers; i++) nomem += LZ6F_compressNoMemBlocks(sink.wctx[i]);
+            if (nomem) {
+                DISPLAYLEVEL(2, "\r%79s\r", "");   /* the progress line */
+                DISPLAYLEVEL(1, "Warning : %s : not enough memory, %u block%s stored uncompressed (the file is valid but larger; "
+                                "try fewer threads -T# or smaller blocks -B#)\n",
+                             srcFileName, nomem, nomem > 1 ? "s" : "");
+            }
+        }
         LZ6IO_sinkClose(&sink);
 
         /* End of Stream mark */

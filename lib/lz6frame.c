@@ -65,6 +65,7 @@ You can contact the author at :
 #include "lz6.h"
 #include "lz6hc.h"
 #include "lz6hc2.h"
+#define LZ6SEQ_INTERNAL_API   /* LZ6_compress_seq_internal */
 #include "entropy/lz6seq.h"
 #include "xxhash.h"
 
@@ -137,6 +138,7 @@ typedef struct LZ6F_cctx_s
     void*  lz6CtxPtr;
     U32    lz6CtxLevel;     /* 0: none;  1: LZ6_stream_t;  2: LZ6_streamHC_t;  3: seq engine;  4: LZ6_hc2ctx_t */
     void*  lightStream;     /* LZ6_stream_t for the light-LZ fallback on seq frames */
+    unsigned nomemBlocks;   /* blocks stored since LZ6F_compressBegin because the seq encoder ran out of memory */
 } LZ6F_cctx_t;
 
 typedef struct LZ6F_dctx_s
@@ -543,6 +545,7 @@ size_t LZ6F_compressBegin(LZ6F_compressionContext_t compressionContext, void* ds
     dstPtr++;
 
     cctxPtr->cStage = 1;   /* header written, now request input data block */
+    cctxPtr->nomemBlocks = 0;
 
     return (dstPtr - dstStart);
 }
@@ -624,8 +627,13 @@ static size_t LZ6F_compressBlock(void* dst, const void* src, size_t srcSize,
 
     if (cctxPtr->prefs.frameInfo.blockCodec == LZ6F_blockCodec_seq)
     {
-        size_t r = LZ6_compress_seq((const char*)src, srcSize, (char*)(cSizePtr+4),
-                                    (size_t)(srcSize-1), cctxPtr->prefs.compressionLevel);
+        size_t r = LZ6_compress_seq_internal((const char*)src, srcSize, (char*)(cSizePtr+4),
+                                             (size_t)(srcSize-1), cctxPtr->prefs.compressionLevel);
+        if (r == LZ6SEQ_ERROR_MEMORY)   /* the encoder could not allocate its memory: stored, and counted */
+        {
+            cctxPtr->nomemBlocks++;
+            r = 0;
+        }
         if (r)
         {
             if (r > srcSize - srcSize/4)   /* weak seq result: try light LZ */
@@ -846,6 +854,11 @@ size_t LZ6F_compressBlockIndependent(LZ6F_compressionContext_t compressionContex
         compressFunc_t compress = LZ6F_selectCompression(cctxPtr->prefs.frameInfo.blockMode, cctxPtr->prefs.compressionLevel, cctxPtr->prefs.frameInfo.blockCodec);
         return LZ6F_compressBlock(dstBuffer, srcBuffer, srcSize, compress, cctxPtr);
     }
+}
+
+unsigned LZ6F_compressNoMemBlocks(LZ6F_compressionContext_t compressionContext)
+{
+    return ((const LZ6F_cctx_t*)compressionContext)->nomemBlocks;
 }
 
 size_t LZ6F_updateContent(LZ6F_compressionContext_t compressionContext, const void* srcBuffer, size_t srcSize)

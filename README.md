@@ -17,9 +17,11 @@ It started as a fork of [LZ5 v1.5] (itself a LZ4 derivative) and grew into its o
 - **x86 branch filter** — CALL/JMP `rel32` operands are converted to absolute addresses on detected code ranges, only where a trial shows it pays (Silesia `ooffice`, a Windows DLL: 44.4% -> 38.2% at level 15).
 - **Multithreaded command line** — `-T#` runs blocks on a worker pool for compression (the seq levels and `--fast`) and decompression (any frame). The output is identical at any thread count (see [Multithreading](#multithreading)).
 
-Current release: **v2.1.0** ([releases](https://github.com/YadeWira/lz6/releases): static Linux x86-64, win64 and win32 binaries).
+Current release: **v2.2.0** ([releases](https://github.com/YadeWira/lz6/releases): static Linux x86-64, win64 and win32 binaries).
 
-New in v2.1.0: `LZ6_compress_seq_opt`, which restricts the block kinds and literal modes the seq encoder writes (for decoders that implement a subset of the format), and a set of 80 test vectors in [bakeoff/seqvec](bakeoff/seqvec/) for independent decoders. No format change, and the same bytes as v2.0.2 by default.
+New in v2.2.0: `--hc` writes **hc v2**, a new block format for decoding speed (smaller than lz5-ex 1.5.6 at every level on Silesia and AIT, and decoded more than twice as fast as seq `-1` on both totals, in memory); the old codec is `--hc1`. Seq levels **`-14` and `-15`** are new: adaptive range-coded blocks, 2.0% and 6.8% smaller than `-13` on Silesia, decoded at LZMA speed (around 90 MB/s). Levels 1-13 are 0.4% to 1.8% smaller on Silesia than in v2.1.0 at the same decoding speed. lz6 2.2 reads every older file; older versions refuse `--hc`, `-14` and `-15` files with a header error. Details in [NEWS](NEWS).
+
+v2.1.0 added `LZ6_compress_seq_opt`, which restricts the block kinds and literal modes the seq encoder writes (for decoders that implement a subset of the format), and a set of 80 test vectors in [bakeoff/seqvec](bakeoff/seqvec/) for independent decoders. No format change, and the same bytes as v2.0.2 by default.
 
 v2.0.2: encoder fixes with no format change (blocks that begin with incompressible data, data after long incompressible runs at `-1` to `-5`, 16-bit samples, UTF-16 text, dropped literal epochs): Silesia 0.3-0.8% smaller than v2.0.1 at every level, and far more on those inputs. v2.0.1 made `-1` compress 3-7% faster than v1.7.1.
 
@@ -33,7 +35,8 @@ v1.7.0 was the **first stable release**: the formats are frozen (the seq stream 
 
 ```
 lz6 -1 file                    # compress (seq engine: about the ratio of the LZMA family's first level, several times faster)
-lz6 -13 file                   # maximum compression
+lz6 -13 file                   # high compression, fast decoding
+lz6 -15 file                   # maximum compression (v2.2.0; decodes at LZMA speed)
 lz6 --fast file                # the fast tier: speed over ratio (--fast=2 is faster still)
 lz6 --hc -9 file         # hc v2 (v2.2.0): larger files than the seq engine, much faster decoding
 lz6 --hc1 -9 file        # classic LZ6-HC frame codec (what --hc wrote until v2.1)
@@ -44,7 +47,7 @@ lz6 -1 -B5 -T0 file      # all cores: same bytes as one thread, several times fa
 lz6 -d -T4 file.lz6      # decompress on 4 threads (any file, any -T)
 ```
 
-Levels 1-13 and `--fast[=N]` (the fast tier) select the seq engine (14 and 15 are 13 for now); the default level uses the classic fast LZ frame codec. v1.6.12-pre renumbered the seq levels: v1.6.11-pre's `-N` is `-(N-2)` now for N >= 3, and its `-2` and `-1` are `--fast=1` and `--fast=2` (a smaller, slower fast tier, see [NEWS](NEWS)). Blocks up to 256MB, match windows up to 32MB. Frames are self-describing and independently decodable per block. `lz6 --help` lists every option; the man page is `programs/lz6.1`.
+Levels 1-15 and `--fast[=N]` (the fast tier) select the seq engine (14 and 15 write adaptive blocks, which decode about ten times slower than 1-13); the default level uses the classic fast LZ frame codec. v1.6.12-pre renumbered the seq levels: v1.6.11-pre's `-N` is `-(N-2)` now for N >= 3, and its `-2` and `-1` are `--fast=1` and `--fast=2` (a smaller, slower fast tier, see [NEWS](NEWS)). Blocks up to 256MB, match windows up to 32MB. Frames are self-describing and independently decodable per block. `lz6 --help` lists every option; the man page is `programs/lz6.1`.
 
 ## Multithreading
 
@@ -66,7 +69,7 @@ The decode column is whole-process wall time (read, page faults, checksum), so i
 
 Each thread works on one block, so the speed-up is bounded by the number of blocks: on large inputs the seq levels default to `-B7` (blocks up to 256MB, chosen for ratio), and `-B5` or `-B4` make more blocks for 0.6-0.8 points of ratio (`-1`: 28.17% default, 28.83% `-B5`) and a better speed-up (details in the [wiki](https://github.com/YadeWira/lz6/wiki/Benchmarks)).
 
-- Compression is threaded for the seq levels (`-1` to `-15`, `--fast`) and for `--hc` (hc v2 blocks are independent; the command line starts fewer threads when they would need more than half the physical memory); `--hc1` and `-0` compress on one thread (their output depends on the context that compresses a block). Decompression is threaded for every codec.
+- Compression is threaded for the seq levels (`-1` to `-15`, `--fast`) and for `--hc` (hc v2 blocks are independent; for both the command line starts fewer threads when they would need more than half the physical memory, 1.5 GB in a 32-bit build); `--hc1` and `-0` compress on one thread (their output depends on the context that compresses a block). Decompression is threaded for every codec.
 - Memory grows with `-B` and `-T` (about two blocks per thread, plus the compressor's tables).
 - For callers with their own threads, `lz6frame.h` has a block-level API (`LZ6F_compressBlockIndependent()`, `LZ6F_decompressBlockIndependent()`, ...); after `LZ6_seq_init()` the library has no mutable global state.
 
@@ -144,7 +147,7 @@ The library is MIT and BSD (permissive). The `lz6` command-line program links th
 
 ## Status
 
-**Stable since v1.7.0.** The compressed formats (frame, plain block, seq stream) are frozen: a stream written by v1.6.11-pre or any later version decodes with every later version. v2.0.0 added seq format 2 (written by 2.x, read by 2.x; format 1 stays readable). v2.2.0 adds the hc v2 block (`--hc`, [lz6_HC2_format.md](lz6_HC2_format.md)) in frames marked by FLG bit 1, which 2.1 and older refuse with a header error; `--hc1` writes the classic frames, byte for byte as `--hc` did in 2.1. The shared library's soname is `liblz6.so.2` (`liblz6.so.1` up to v1.7.1); the API is what `lz6.h`, `lz6hc.h`, `lz6frame.h`, `lz6seq.h` and `lz6hc2.h` declare.
+**Stable since v1.7.0.** The compressed formats (frame, plain block, seq stream) are frozen: a stream written by v1.6.11-pre or any later version decodes with every later version. v2.0.0 added seq format 2 (written by 2.x, read by 2.x; format 1 stays readable). v2.2.0 adds the hc v2 block (`--hc`, [lz6_HC2_format.md](lz6_HC2_format.md)) in frames marked by FLG bit 1, which 2.1 and older refuse with a header error; `--hc1` writes the classic frames, byte for byte as `--hc` did in 2.1. The shared library's soname is `liblz6.so.2` (`liblz6.so.1` up to v1.7.1); the API is what `lz6.h`, `lz6hc.h`, `lz6frame.h`, `lz6seq.h` and `lz6hc2.h` declare, except the block of `lz6hc.h` marked internal (the seq codec's hooks into the match finder, which change between versions).
 
 **Not promised:** the bytes an encoder writes for the same input (levels are retuned between versions; 32-bit and 64-bit builds differ for some inputs; aarch64 and x86-64 agree). Within one build the output does not depend on the thread count or on where the input sits in memory.
 

@@ -105,7 +105,8 @@ for clone in bmi2 default; do
   out=$(run "$W/xfuzz2_$clone" "$N" "$W"/set/*.seq 2>&1); rc=$?
   if [ $rc -eq 0 ]; then note "PASS xfuzz2 $clone ($N): $(echo "$out" | tail -1)"; else note "FAIL xfuzz2 $clone rc=$rc: $(echo "$out" | flat 500)"; fi
   for t in rpzero planemerge guard planedelta; do
-    $CC "${SAN[@]}" "${X[@]}" "${INC[@]}" "$GATE/$t.c" "${S[@]}" -o "$W/${t}_$clone" -lm || { note "FAIL build $t $clone"; continue; }
+    T=(); [ "$t" = planedelta ] && T=(-DLZ6_TUNING)   # planedelta drives the encoder through LZ6_NO_PLANEDELTA / LZ6_PLANEDELTA_FORCE
+    $CC "${SAN[@]}" "${X[@]}" "${T[@]}" "${INC[@]}" "$GATE/$t.c" "${S[@]}" -o "$W/${t}_$clone" -lm || { note "FAIL build $t $clone"; continue; }
     out=$(run "$W/${t}_$clone" 2>&1); rc=$?
     if [ $rc -eq 0 ]; then note "PASS $t $clone: $(echo "$out" | tail -1 | head -c 120)"; else note "FAIL $t $clone rc=$rc: $(echo "$out" | flat 300)"; fi
   done

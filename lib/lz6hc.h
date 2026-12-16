@@ -116,6 +116,14 @@ int LZ6_compress_HC_extStateHC(void* state, const char* src, char* dst, int srcS
    non-zero value returned by `cb`. */
 typedef int (*LZ6HC_seq_cb)(void* opaque, size_t lit_len, size_t match_len, size_t offset);
 
+/* ---- INTERNAL: hooks for lz6's own seq codec (lib/entropy/lz6seq.c) -------------------------------------------
+ * Everything from here to the matching END INTERNAL line (LZ6HC_SP_LEN, LZ6HC_seqPrice, LZ6HC_setSeqPrice,
+ * LZ6HC_noXrep, LZ6HC_getSeqSearch, LZ6HC_setSeqSearch, LZ6HC_seqLevelIsOptimal, LZ6HC_SEQ_PRE_LEVEL,
+ * LZ6HC_SEQ_RC_ROW, LZ6HC_seqFast1Params, LZ6HC_seqFast1Opts) is not part of the API. It is declared here only so
+ * that lz6seq.c can drive the match finder, and it changes with the seq codec: no API or ABI stability between
+ * versions, whatever the soname says (LZ6HC_seqPrice gained fields in the middle in 2.2.0, and liblz6.so.2 stayed).
+ * Do not use it from outside lz6; use LZ6_compress_seq / LZ6_compress_seq_opt (lz6seq.h) instead. */
+
 /* Entropy-aware prices for the optimal parser (seq path). Units are 1/16
  * bit. ll[n] / ml[n]: cost of coding a literal length n / match length n
  * (symbol + extra bits), saturating at LZ6HC_SP_LEN; of[b*8 + (offset & 7)]:
@@ -160,6 +168,8 @@ int LZ6HC_seqFast1Params(int level, unsigned* hashLog, unsigned* hashBytes, unsi
  * whether rep1/rep2 are probed right after a match (fullSearch) and how many positions at each end of a
  * match are indexed (1..3: hashLog3) */
 void LZ6HC_seqFast1Opts(int level, unsigned* ways, unsigned* rep3, unsigned* insPairs);
+/* ---- END INTERNAL (hooks for lz6seq.c) ---------------------------------------------------------------------- */
+
 int LZ6HC_compress_sequences(void* state, const char* src, size_t srcSize,
                               LZ6HC_seq_cb cb, void* opaque);
 

@@ -258,6 +258,11 @@ size_t LZ6F_flush(LZ6F_compressionContext_t cctx, void* dstBuffer, size_t dstMax
  */
 size_t LZ6F_compressBlockIndependent(LZ6F_compressionContext_t cctx, void* dstBuffer, size_t dstMaxSize, const void* srcBuffer, size_t srcSize);
 size_t LZ6F_updateContent(LZ6F_compressionContext_t cctx, const void* srcBuffer, size_t srcSize);
+/* LZ6F_compressNoMemBlocks() (since 2.2.0): how many blocks this context has stored uncompressed since its
+ * LZ6F_compressBegin() because the seq encoder could not allocate its working memory (not because storing was
+ * smaller). The frame is valid and decodes, but it is larger than it should be: a caller can tell the user (the lz6
+ * CLI prints a warning) or try again with fewer threads or smaller blocks. 0 for the other codecs. */
+unsigned LZ6F_compressNoMemBlocks(LZ6F_compressionContext_t cctx);
 size_t LZ6F_decompressBlockIndependent(void* dstBuffer, size_t dstCapacity, const void* payload, unsigned blockHeaderWord);
 
 size_t LZ6F_compressEnd(LZ6F_compressionContext_t cctx, void* dstBuffer, size_t dstMaxSize, const LZ6F_compressOptions_t* cOptPtr);

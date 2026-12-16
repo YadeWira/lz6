@@ -287,6 +287,7 @@ size_t fse_encode(const unsigned* syms, size_t n, int maxSym,
         if (d == 0) continue;
         inv_arr[i] = (numer + d - 1) / d;
     }
+    (void)inv_arr;  /* 64-bit builds only */
     (void)inv_M;  /* parameter accepted but ignored; see comment above */
 
     /* stream allocation: worst case ~ n * 1.5 bytes + 4 (state) + slack */

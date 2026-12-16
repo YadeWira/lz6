@@ -100,6 +100,18 @@ size_t LZ6_compress_seq_opt(const char* src, size_t srcSize,
                             char* dst, size_t dstCap, int level,
                             unsigned blockMask, unsigned litMask);
 
+#ifdef LZ6SEQ_INTERNAL_API
+/* Internal, for lz6frame.c (no API or ABI stability): LZ6_compress_seq that tells an allocation failure apart. Where
+ * LZ6_compress_seq returns 0 because the encoder could not allocate its working memory, this returns
+ * LZ6SEQ_ERROR_MEMORY (the caller stores the block and can say why); otherwise the same result and the same bytes. */
+#define LZ6SEQ_ERROR_MEMORY ((size_t)-1)
+#if defined(__GNUC__) && !defined(_WIN32) && !defined(__CYGWIN__)
+__attribute__((visibility("hidden")))   /* not exported by the shared library */
+#endif
+size_t LZ6_compress_seq_internal(const char* src, size_t srcSize,
+                                 char* dst, size_t dstCap, int level);
+#endif
+
 /* Builds the codec's lookup tables. Called lazily by the functions below, which
  * is a data race if the first calls come from several threads at once: call it
  * once before starting threads (LZ6F_create*Context do). Idempotent. */

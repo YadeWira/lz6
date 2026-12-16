@@ -1,3 +1,117 @@
+v2.2.0
+- NEW BLOCK FORMATS, NEW FRAME MARKS. `--hc` writes a new codec, hc v2, and seq levels -14 and -15 write a new kind of seq block, the adaptive
+  block; lz6 2.1 and older refuse both kinds of frame with a header error instead of misreading them. Every frame written by 1.x, 2.0.x and 2.1.0
+  still decodes. Levels 1 to 13 keep their format (their streams decode with 2.0.x and 2.1.0) but write other bytes: they are smaller at every
+  level. `--hc1` writes byte for byte what `--hc` wrote in 2.1.0. Decoding needs no option: the frame says which codec wrote it.
+- hc v2 (`--hc`, levels 1-15; lz6_HC2_format.md, lib/lz6hc2.h): byte-aligned LZ blocks of at most 16 MiB, made of stored and LZ segments; an LZ
+  segment has a token stream, a side stream (offsets and length extensions) and a literal stream, and five kinds of token (rep0, rep1, offsets of 8,
+  16 and 24 bits; offsets up to 2^24 - 1). The block format is frozen in 2.2.0. The encoder writes the same bytes on x86-64, i386 and aarch64 and at
+  any `-T#`. `--hc` alone is level 1. A frame with hc v2 blocks sets FLG bit 1 (and bit 29 of each block header) and has independent blocks of at
+  most 16 MB: with `--hc`, `-B6` and `-B7` become `-B5`, and a file above 16 MB gets `-B5`. lz6 2.1.0 and 1.7.1 refuse such a frame with "Header
+  error : ERROR_reservedFlag_set" (exit code 62) and write nothing.
+- hc v2 against lz5-ex 1.5.6 at the same level, the three conditions it was made to meet, on the group totals of Silesia and AIT: smaller at every
+  level (Silesia 0.93% at -3 to 5.46% at -8, AIT 0.16% at -14 to 1.81% at -2); decoding at least twice as fast as seq -1 (2.34 times at the lowest
+  on Silesia, at -7, and 2.19 times on AIT, at -9, built with gcc 14; 2.37 and 2.26 times with clang 19); compressing in no more time (0.42 to 0.94
+  of lz5-ex's user cycles: AIT -7 and Silesia -4). Measured in-process (blocks of 16 MiB, no frame) on one core of a Xeon E5-2697A v4 at normal
+  load; the decode figures are one pass of the released decoder (12 passes of the decoder before its last change never went below 2.13 times).
+  Sizes: Silesia 110,751,291 bytes at -1, 71,221,776 at -9, 62,479,603 at -15 (lz5-ex 113,235,047, 72,825,877, 65,886,603); AIT 8,463,971 at -1,
+  6,534,737 at -15 (lz5-ex 8,605,668, 6,565,975). Each level is smaller than the one before on both groups.
+- hc v2 through the command line, against lz5-ex 1.5.6 with `-B5` (Silesia webster and mozilla, levels 1, 6, 12 and 15, one core, the machine at
+  load 29-36): `--hc` took 0.54 to 0.88 of lz5-ex's time to compress and its files were 1.9% to 7.5% smaller; it decoded in 61 to 122 ms where
+  lz5-ex took 90 to 163 ms and seq -1 1.50 to 2.20 times as long as `--hc` (process start, file I/O and the frame checksum included).
+- hc v2 memory: a compression context for 16 MiB blocks takes about 37 to 41 MiB at levels 1-7, 69 MiB at 8, 78 MiB at 9-11, 102 MiB at 12, 174 MiB
+  at 13 and 182 MiB at 14-15 (levels 13-15 size their match tree to the block: 19 and 27 MiB for 1 MiB blocks). `-T#` now compresses `--hc` on
+  several threads (`--hc1` stays on one) and uses fewer threads than asked when they would need more than half the physical memory (1.5 GB in a
+  32-bit build); `-v` says so.
+- `--hc1` is the classic hc codec, unchanged: its block format and `LZ6_compress_HC_window`, `LZ6_compress_fast_window`, `LZ6_decompress_safe` and
+  `LZ6_compressBound` are as in 2.1.0 (the same bytes in 456 cases: levels 1-15 and accelerations 1, 2, 4 and 8, each with window logs 16, 20 and
+  24, on 8 files), `--hc1 -N` writes what 2.1.0's `--hc -N` wrote, and 2.1.0 and 1.7.1 decode it. At the same level number `--hc1` can be smaller
+  than `--hc` (webster at -12: 10.68 MB against 11.84 MB, +10.8% for `--hc`), but there it took 7 times as long to compress (51.7 s against 7.4 s)
+  and decoded 1.5 times slower. For the ratio of 2.1's `--hc -12`, use `--hc1 -12`.
+- seq levels -14 and -15: adaptive blocks (block flags 0x60, a format extension specified in lz6_Seq_format.md). The block is a raw LZMA1 stream
+  whose dictionary is the block itself: any LZMA decoder given lc, lp, pb, a dictionary of the block's size and the unpacked size decodes it. Level
+  14 writes lc 3, lp 0, pb 2; level 15 picks lc, lp and pb for each block (and each lane of a plane block) and writes one-byte reps and 2-byte
+  matches. An x86 block and the lanes of a plane block may hold an adaptive block. A frame that may hold them carries version '11' in its FLG byte;
+  lz6 2.0 and 2.1 refuse it ("Header error : ERROR_headerVersion_wrong"). In 2.1.0 levels 14 and 15 were level 13.
+- seq -14 and -15 sizes: whole Silesia 50,565,009 bytes at -13, 49,553,172 at -14 (-2.00%), 47,108,974 at -15 (-4.93% against -14); AIT 4,989,291,
+  4,880,439 (-2.18%) and 4,821,470 (-1.21%). Against 2.1.0's -13 (51,255,146 and 4,999,829): -14 is 3.32% and 2.39% smaller, -15 8.09% and 3.57%.
+  Compression CPU time on Silesia: 275 s at -13, 346 s at -14, 1,856 s at -15 (AIT 6.1, 8.5 and 67.5 s; CPUs shared, load 7-17). No file of the two
+  sets is larger at -15 than at -14. The decoder of adaptive blocks decodes as fast as liblzma 5.8 on the same streams: 0.99 times its speed in
+  total on 9 Silesia files and AIT B and C (1.06 to 1.12 on nci, reymont and webster; 0.90 to 0.97 on AIT B and C, xml, sao, samba and mozilla),
+  in-process on one core.
+- seq levels 1 to 13 smaller, no format change: parser and entropy-stage changes (prices that follow the block's statistics, more repeat-offset
+  candidates, a best-first epoch split, more search at some levels). Whole Silesia against 2.1.0: -0.75% at -1, -0.55% at -2 and -3, -0.37% at -4,
+  -0.54% at -5, -0.57% at -6, -1.10% at -7, -1.78% at -8, -1.83% at -9, -1.31% at -10, -1.34% at -11, -1.33% at -12, -1.35% at -13; AIT -0.06% to
+  -0.39%. On a 166-file set the totals are 0.16% to 0.77% smaller and no file grew by more than 0.1% at any level. Compression time on 7 files: 0.82
+  (-13) to 1.046 (-6) of 2.1.0's; decoding time 0.95 to 1.02 of 2.1.0's, which is within the noise of the measurement (a loaded machine). A single
+  block of 256 MB is 0.55% to 2.70% smaller at levels 1-6: the epoch split takes the cut that saves most first, which changes only blocks that reach
+  the limit of 255 literal or 1023 sequence cuts. Every level 1-13 stream decodes with 2.1.0 (247 streams checked); `LZ6_compress_seq` and
+  `LZ6_compress_seq_opt` no longer write 2.1.0's bytes, which was never promised.
+- hc v1 decoder (`LZ6_decompress_safe`, which decodes `--hc1` and `-0` frames and the `--hc` frames of earlier versions): a fast path for short
+  sequences, no format change. On whole-file blocks of 5 files at levels 1, 4, 9, 12 and 15 it decodes 1.22 to 1.35 times as fast as 2.1.0's
+  (geometric means per level). The frame decoder no longer zero-fills two buffers of the block size that the command line never uses (they came from
+  calloc, and the command line's malloc settings made the zeroing real): through the command line, decoding 2.1.0's `--hc -1` frame of xml went from
+  20.8 to 9.1 ms and that of dickens from 30.4 to 18.5 ms (files with 16 MB blocks; 64 MB blocks were not affected).
+- fix, library: `LZ6_decompress_safe` accepted offset 0 in a malformed block: the match copied bytes of the destination that had not been written,
+  so what a corrupt block decoded to depended on uninitialised memory (lz5-ex and LZ5 1.5 do the same). Offset 0 is rejected now; no encoder writes
+  it. On 2.3 million mutated blocks the new decoder returns what 2.1.0's does with that one check added.
+- fix, frame API: the frame decoder left `frameInfo.blockCodec` at 0 (lz) for every frame, seq frames included; it now says lz, seq or hc2.
+- fix, command line: a seq level with `-T#` could store blocks uncompressed without a word when memory ran short. The seq encoder returns 0 when it
+  cannot allocate its working memory, and the frame took that for an incompressible block: the file was valid but up to 10 times larger, the exit
+  code 0, and its bytes depended on the free memory and on `-T#`. 2.2.0's levels need more memory per thread than 2.1.0's, so a 32-bit process ran
+  into it first: on win32 (win10, win7), 20 copies of Silesia xml (106,905,600 bytes) at `-9 -B5 -T16` gave 35,974,568 bytes instead of 3,385,921
+  (19,679,646 at `-T8`); a Linux i386 build under `ulimit -v 1700000` gives the same, and 2.1.0 under 1.4 GB. Any process can reach it (a 64-bit one
+  under a ulimit or a cgroup). The command line now caps the seq threads by memory as it does for `--hc`: a table of the peak memory of one context,
+  measured with a malloc counter for every level and block size, plus 20% (with 16 MB blocks 133-152 MB at `--fast` and levels 1-6, 319 MB at 7-11
+  and 14, 347 MB at 12-13, 381 MB at 15; with 256 MB blocks 1.6 to 3.1 GB) and four block buffers (two blocks in flight, input and output) per
+  thread, all under half the physical memory (1.5 GB in a 32-bit build); `-v` says so. The repro now runs on 4 threads and writes 3,385,921 bytes.
+  When a block is still stored because memory ran out, the command line says so, also without `-v`: "Warning : FILE : not enough memory, N blocks
+  stored uncompressed (the file is valid but larger; try fewer threads -T# or smaller blocks -B#)", exit code 0. No format change; with enough
+  memory the output is the same as before.
+- fix, library: when the seq encoder could not grow its sequence arrays (an allocation failure), an array that realloc had already moved was
+  freed again by the caller.
+- API: lib/lz6hc2.h (`LZ6_compress_hc2`, `LZ6_decompress_hc2`, `LZ6_decompress_hc2_exact`, `LZ6_getDecodedSize_hc2`, `LZ6_compressBound_hc2`,
+  `LZ6_createHC2`, `LZ6_freeHC2`; reentrant, one context per thread) and `LZ6F_blockCodec_hc2` in lz6frame.h. `LZ6SEQ_BLOCK_RC` (0x10) allows
+  adaptive blocks in `LZ6_compress_seq_opt`, and `LZ6SEQ_BLOCK_ALL` grew from 0x0F to 0x1F: a caller that passes 0x0F gets level 13's blocks at
+  levels 14 and 15. In lz6hc.h, `LZ6HC_seqPrice` has new fields (rep1, rep2, litpre, litbase, tab, tablog), so a program that fills it must be
+  compiled again, and `LZ6HC_noXrep`, `LZ6HC_getSeqSearch` and `LZ6HC_setSeqSearch` are new. The soname stays liblz6.so.2. `-b` benchmarks hc v2
+  with `--hc` and hc v1 with `--hc1`.
+- API: `LZ6F_compressNoMemBlocks()` (lz6frame.h) gives the number of blocks a compression context has stored uncompressed since
+  `LZ6F_compressBegin()` because the seq encoder could not allocate its memory (the command line's warning comes from it). `LZ6_compress_seq`
+  and `LZ6_compress_seq_opt` keep their signatures and their output, and still return 0 in that case.
+- lz6hc.h: the hooks of the seq codec (`LZ6HC_SP_LEN`, `LZ6HC_seqPrice`, `LZ6HC_setSeqPrice`, `LZ6HC_noXrep`, `LZ6HC_getSeqSearch`,
+  `LZ6HC_setSeqSearch`, `LZ6HC_seqLevelIsOptimal`, `LZ6HC_SEQ_PRE_LEVEL`, `LZ6HC_SEQ_RC_ROW`, `LZ6HC_seqFast1Params`,
+  `LZ6HC_seqFast1Opts`) are marked internal: they are there for lz6seq.c, are not part of the API, and change between versions with no API or
+  ABI stability (2.2.0 added fields in the middle of `LZ6HC_seqPrice` and the soname stayed liblz6.so.2). Use `LZ6_compress_seq` or
+  `LZ6_compress_seq_opt`.
+- the library and the command line read no environment variable. 16 tuning and diagnostic hooks, none of them documented, were read by every
+  build up to now (2.1.0 too): 14 in the seq encoder (LZ6_NO_SEQGUARD, LZ6_NO_SEQPRICE, LZ6_SEQPRICE_PRE, LZ6_SEQPRICE_PASSES, LZ6_NO_EPOCHS,
+  LZ6_FIXED_TLOG, LZ6_NO_TABLE_REPEAT, LZ6_TLOG_LL, LZ6_TLOG_ML, LZ6_TLOG_OF, LZ6_NO_PLANEDELTA, LZ6_PLANEDELTA_FORCE, LZ6_SEQ_VERBOSE,
+  LZ6_SEQ_STATS) and 2 in the command line (LZ6_SEG_MINSEG, LZ6_SEG_THRESHOLD). They are compiled only with `-DLZ6_TUNING` now, which reads
+  them as before; `-DLZ6_SEQ_TUNING` (the finer hooks of lz6seq.c and lz6hc.c, already off by default) implies it. The output is the same:
+  1,050 x86-64 command-line cases (25 files x 42 option sets: `-0`, `--fast`, levels 1-15, `--hc`, `--hc1`, `-T#`, `-B#`) give the same bytes
+  as before with the default build and with a `-DLZ6_TUNING` build, 400 i386 cases the same with the default build, and with each of 15
+  variables set the `-DLZ6_TUNING` build writes what the previous build wrote (375 cases, 140 of them changed by the variable).
+  `bakeoff/seqgate.sh` builds its planedelta test with `-DLZ6_TUNING`.
+- spec: lz6_HC2_format.md (the hc v2 block, complete enough for an independent decoder); lz6_Frame_format.md (FLG bit 1, block header bit 29,
+  version '11'); lz6_Seq_format.md (the adaptive block and its coder in full, and what lz6 writes in it).
+- tests: `bakeoff/hc2vec/` holds 110 hc v2 blocks for decoder writers (16 assembled by hand, 19 that a decoder must reject, 75 from the encoder at
+  levels 1-15 on 5 inputs), decoded by the library and by `jref.c`, a decoder written from the spec alone; x86-64, i386 and aarch64 give the same
+  encoder bytes. `bakeoff/hc2/hc2gate.sh` (run by `bakeoff/seqgate.sh`): crafted and mutated blocks against jref, frames, threads under TSAN, 64-bit
+  and 32-bit under ASAN and UBSan. libFuzzer targets `bakeoff/fuzz/fz_hc2_dec`, `fz_hc2_rt`, `fz_hc2_diff`. `bakeoff/clitest/old/` holds 7 frames
+  written by 1.7.1 and 2.1.0: clitest decodes them and checks that `--hc1 -9` and `-0` still write 2.1.0's bytes. 12 more seq vectors: 7 adaptive
+  blocks from lz6, 5 from liblzma 5.8's raw LZMA1 encoder (`bakeoff/seqvec/lzmavec.c`), which writes other lc, lp and pb, short reps and 2-byte
+  matches. `.github/test.sh` runs the hc2 vectors on every CI platform.
+- known, not fixed: decoding `--hc` is not twice as fast as seq -1 on every file: at levels 4-15 AIT A, AIT G and x-ray decode slower than that, and
+  the AIT total passes because the incompressible files E and F decode about 11 times as fast as with seq. The compression-time result rests partly
+  on lz5-ex's memory stalls on this machine: at levels 9-12 `--hc` runs 1.25 to 1.46 times lz5-ex's instructions on Silesia, and in one run at load
+  40-50 level 14 took 1.12 of lz5-ex's cycles. The fast levels of `--hc` miss some long repeats: level 1 stores a 16 MiB block of AIT A repeated
+  almost raw (16.7 MB, 1.31 MB at level 2), and level 4 stores random data that repeats after 4 to 15 MiB. `-14` is larger than `-13` on some files
+  (AIT E +0.17%, webster +0.13%, dickens +0.10%, x-ray +0.02%). `--hc --fast=N` is taken as `--hc -1` without a message. A frame made through the
+  library with the default block size (`blockSizeID` 0) has 64 KB blocks, which cost hc v2 ratio (about 3% at level 1 and 13% at level 13 on 20 MB
+  of mozilla against 16 MB blocks). lib/hc2 does not build with MSVC (the encoder uses `__builtin_clz` and similar without a fallback, as lz6hc.c
+  and lz6seq.c already did).
+
 v2.1.0
 - NEW API, NO FORMAT CHANGE, SAME BYTES. `LZ6_compress_seq_opt(src, n, dst, cap, level, blockMask, litMask)` (lib/entropy/lz6seq.h) restricts what
   the seq encoder may write: the kinds of block (LZ6SEQ_BLOCK_X86, _PLANE, _PLANE_DELTA, _PRNG) and the literal modes (LZ6SEQ_LIT(1), (3), (5),
