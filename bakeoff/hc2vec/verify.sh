@@ -10,7 +10,7 @@
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=${1:-${TMPDIR:-/tmp}/lz6-hc2vec}
-RUN=${RUN:-taskset -c 0-7}
+RUN=${RUN-taskset -c 0-7}
 V=$HERE/vectors; OUT=${VERIFY_OUT:-$HERE/VERIFY.tsv}; bad=0
 if [ ! -f "$WORK/a_max_osize.orig" ]; then   # the one original not stored (16 MiB): the assembler writes it again
   mkdir -p "$WORK/regen" && "$WORK/mkvec" "$WORK/regen" > /dev/null && mv "$WORK/regen/a_max_osize.orig" "$WORK/" && rm -rf "$WORK/regen"

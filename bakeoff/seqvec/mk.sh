@@ -17,7 +17,7 @@ WORK=${1:-${TMPDIR:-/tmp}/lz6-seqvec}
 SIL=${SIL:-/mnt/IA_LAB/agentes/lz6/silesia}
 AIT=${AIT:-/mnt/IA_LAB/agentes/lz6/tmp_backup/ait_train}
 AU=${AU:-/mnt/IA_LAB/agentes/lz6/v21/wf/audit2}
-RUN=${RUN:-taskset -c 0-7}
+RUN=${RUN-taskset -c 0-7}
 V=$HERE/vectors
 mkdir -p "$WORK" "$V"
 

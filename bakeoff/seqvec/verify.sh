@@ -13,7 +13,7 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 WORK=${1:-${TMPDIR:-/tmp}/lz6-seqvec}
 REF=${2:-}
-RUN=${RUN:-taskset -c 0-7}
+RUN=${RUN-taskset -c 0-7}
 V=$HERE/vectors
 OUT=$HERE/VERIFY.tsv
 [ -f "$WORK/a_big_offsets.orig" ] || "$WORK/mkvec" -big "$WORK/a_big_offsets.orig"
