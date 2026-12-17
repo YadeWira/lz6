@@ -21,12 +21,14 @@ typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t
 #  define LZ6HC2_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #  define LZ6HC2_INLINE static inline __attribute__((always_inline))
 #  define LZ6HC2_NOINLINE __attribute__((noinline))
+#  define LZ6HC2_COLD __attribute__((noinline, cold))
 #  define LZ6HC2_ALIGN(a) __attribute__((aligned(a)))
 #else
 #  define LZ6HC2_LIKELY(x) (x)
 #  define LZ6HC2_UNLIKELY(x) (x)
 #  define LZ6HC2_INLINE static inline
 #  define LZ6HC2_NOINLINE
+#  define LZ6HC2_COLD
 #  define LZ6HC2_ALIGN(a)
 #endif
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
@@ -180,6 +182,11 @@ LZ6HC2_INLINE u32 LZ6HC2_hash(const u8* p, int hlog, int hmin) {
 /* tagged hash value: the top bits index the table, bits 56..63 of (hv >> 24)... see the fast parsers */
 LZ6HC2_INLINE u64 LZ6HC2_hv(const u8* p, int hm) { return (LZ6HC2_rdle64(p) << (64 - 8 * hm)) * 0xCF1BBCDCB7A56463ull; }
 #define LZ6HC2_TAGM 0xFF000000u
+/* strat 0 long table (scan flag bit 3, lz6hc2_fast.c): 2^LZ6HC2_fltlog(n) entries after ht, n / 256 for an n-byte
+ * block, between 2^10 and 2^16 */
+LZ6HC2_INLINE int LZ6HC2_fltlog(size_t n) { int l = 10; while (l < 16 && ((size_t)1 << (l + 8)) < n) l++; return l; }
+/* strat 4 grid table (pen bit 12, lz6hc2_dfast.c): 2^LZ6HC2_dltlog(n) entries after ht, n / 128, between 2^10 and 2^17 */
+LZ6HC2_INLINE int LZ6HC2_dltlog(size_t n) { int l = 10; while (l < 17 && ((size_t)1 << (l + 7)) < n) l++; return l; }
 
 /* hash chain insertion up to (not including) upto */
 LZ6HC2_INLINE void LZ6HC2_hc_ins(LZ6HC2_cctx* w, const u8* s, u32 upto) {

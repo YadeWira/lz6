@@ -28,12 +28,12 @@
 static const LZ6HC2_params LZ6HC2_levels[LZ6HC2_MAX_CLEVEL + 1] = {
     /* strat hlog clog depth nice accel lazy pen hmin   sblog rawrel rawseq */
     { 0, 12,  0,  130,    0,   4, 0,   0, 5,   17, 0, 0 },
-    { 0, 12,  0,  130,    0,   4, 0,   0, 5,   17, 0, 0 },   /* 1  strat 0: depth - 1 = scan flags (lz6hc2_fast.c) */
-    { 0, 13,  0,  134,    0,   2, 0,   0, 6,   17, 0, 0 },   /* 2 */
-    { 0, 13,  0,  134,    0,   1, 0,   0, 5,   17, 0, 0 },   /* 3  (v10: scan flags 132 -> 133, no hash insertion at match end - 2: (c) Silesia 0.97 -> 0.92 of lz5ex in cycles, Silesia +0.24%, AIT +0.33%) */
-    { 4, 17,  0,   32,   12,   3, 1,  23, 4,   12, 0, 12 },  /* 4  strat 4: pen = flags (lz6hc2_dfast.c) */
-    { 4, 17,  0,   32,   64,   3, 1,   5, 4,   17, 0, 15 },  /* 5 */
-    { 4, 18,  0,    8,   64,   7, 1, 128, 4,   15, 0, 16 },  /* 6 */
+    { 0, 12,  0,  154,    0,   4, 0,   0, 5,   17, 0, 0 },   /* 1  strat 0: depth - 1 = scan flags (lz6hc2_fast.c); 2.3: + 8 long table, + 16 grid table */
+    { 0, 13,  0,  158,    0,   2, 0,   0, 6,   17, 0, 0 },   /* 2 (2.3: long and grid tables) */
+    { 0, 13,  0,  142,    0,   1, 0,   0, 5,   17, 0, 0 },   /* 3  (2.3: long table) (v10: scan flags 132 -> 133, no hash insertion at match end - 2: (c) Silesia 0.97 -> 0.92 of lz5ex in cycles, Silesia +0.24%, AIT +0.33%) */
+    { 4, 17,  0,   32,   12,   3, 1, 4119, 4,  12, 0, 12 },  /* 4  strat 4: pen = flags (lz6hc2_dfast.c); 2.3: + 4096 = grid table */
+    { 4, 17,  0,   32,   64,   3, 1, 4101, 4,  17, 0, 15 },  /* 5 (2.3: grid table) */
+    { 4, 18,  0,    8,   64,   7, 1, 4224, 4,  15, 0, 16 },  /* 6 (2.3: grid table, so that L6 is not larger than L5 on repeats) */
     { 4, 19,  0,    8,   64,   7, 2, 128, 4,   15, 0, 16 },  /* 7  (stage 3: strat 1 rows were larger than L6) */
     { 4, 22,  0,    8,   64,   7, 2, 1152, 4,  15, 0, 16 },  /* 8  (v9 t_hi: hlog 22, far-match penalty: pen = flags 128 | 4 << 8) */
     { 7, 20, 22,    2,   20,  12, 1,  16, 4,   17, 0, 0 },   /* 9  strat 7: lz6hc2_mid.c (v9 t_mid; integ: nice 20, no far price) */
@@ -72,7 +72,7 @@ static void LZ6HC2_sanitize(LZ6HC2_params* p) {
     p->nice = LZ6HC2_clampi(p->nice, 4, 1 << 16);
     p->accel = LZ6HC2_clampi(p->accel, 0, 16);
     p->lazy = LZ6HC2_clampi(p->lazy, 0, p->strat == 7 ? 64 : 2);
-    p->pen = LZ6HC2_clampi(p->pen, 0, 4096);
+    p->pen = LZ6HC2_clampi(p->pen, 0, 8191);
     p->hmin = LZ6HC2_clampi(p->hmin, 4, 8);
     if (p->strat == 0 && p->hmin < 5) p->hmin = 5;
     if (p->sblog) p->sblog = LZ6HC2_clampi(p->sblog, 10, 24);
@@ -90,6 +90,8 @@ static int LZ6HC2_ws(LZ6HC2_cctx* w, size_t n, const LZ6HC2_params* lv) {
         w->cap = c;
     }
     size_t hn = (size_t)1 << lv->hlog; int clog6 = lv->clog;
+    if (lv->strat == 0 && ((lv->depth - 1) & 24)) hn += ((size_t)1 << LZ6HC2_fltlog(n)) + (((lv->depth - 1) & 16) ? (size_t)1 << LZ6HC2_dltlog(n) : 0);   /* strat 0 long and grid tables after ht (lz6hc2_fast.c) */
+    if (lv->strat == 4 && (lv->pen & 4096)) hn += (size_t)1 << LZ6HC2_dltlog(n);        /* strat 4 grid table after ht (lz6hc2_dfast.c) */
     if (hn > w->htcap) { free(w->ht); w->ht = (u32*)malloc(hn * 4); if (!w->ht) { w->htcap = 0; return -1; } w->htcap = hn; }
     if (lv->strat == 6) {
         /* the tree is indexed by position & (2^clog - 1) and only reaches 2^clog - 1 back, so for a block of n <= 2^c

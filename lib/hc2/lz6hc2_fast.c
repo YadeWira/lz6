@@ -28,12 +28,75 @@ unsigned long long LZ6HC2_st_probe, LZ6HC2_st_rep, LZ6HC2_st_hit, LZ6HC2_st_rej,
 /* Scan flags fl (the level's depth - 1; depth is unused otherwise by strat 0):
  *   bit 0     no hash insertion at match end - 2 (the hc2s rule; one hash per sequence saved)
  *   bit 2     hash insertion at match start + 1 (better candidates than end - 2 for the same cost)
+ *   bit 3     long table (2.3, L1-3): at anchors, the probes whose ht index is a multiple of 2^LZ6HC2_FAK (content-
+ *             defined, so a copy meets the anchors of its original; no extra hashing), and only after the ht candidate
+ *             failed, look up and insert an 8-byte hash in a table of 2^LZ6HC2_fltlog(n) entries after ht; a candidate
+ *             there is taken when it matches LZ6HC2_FLTMIN bytes or more. The small ht forgets anything more than a
+ *             few hundred KB back; this finds long repeats at any distance in the block, and rep0 then follows them
+ *             (repeats of 1-15 MiB in a 16 MiB block: 56-84 MB -> 36-145 KB at L1-3; Silesia -0.2%, +1.5-4% time).
+ *   bit 4     grid table (2.3, L1-2): copies of random or compressed data, where the probes skip and the anchors of
+ *             bit 3 rarely meet the same positions in the original and its copy. At an anchor while skipping (step >=
+ *             LZ6HC2_FGSTEP), the positions that are multiples of LZ6HC2_FGRID passed since the last such anchor go into
+ *             a table of 2^LZ6HC2_dltlog(n) entries after the long table, and up to LZ6HC2_FGRID positions from ip are
+ *             looked up there (LZ6HC2_fast_gt); a candidate of LZ6HC2_FGMIN bytes or more is taken. With this bit the
+ *             anchors also come more often as the step grows ((h & 255) <= step >> LZ6HC2_FGSH), so that a copy is
+ *             caught within about 64 KB whatever the step. Repeats of 1-15 MiB of random data: up to 4 MB -> 30 bytes
+ *             at L1-2; +0.7-1.5% time on Silesia (x-ray, the skipping file, +15%).
  *   bits 6..7 skip ramp: the probe step grows by one every 2^rs failed probes, rs = 6 (hc2s), 5, 4, 7
  * mmin (nice, >= 4): minimum new-offset match, minus 1 below 64 KB and minus 2 below 256 (never below the kind's). */
+#ifndef LZ6HC2_FAK
+#define LZ6HC2_FAK 8
+#endif
+#ifndef LZ6HC2_FGRID
+#define LZ6HC2_FGRID 256
+#endif
+#ifndef LZ6HC2_FGSH
+#define LZ6HC2_FGSH 6
+#endif
+#ifndef LZ6HC2_FGSTEP
+#define LZ6HC2_FGSTEP 16
+#endif
+#define LZ6HC2_FGMIN 256
+#ifndef LZ6HC2_FLTMIN
+#define LZ6HC2_FLTMIN 32
+#endif
+/* the long and grid tables (scan flags bits 3 and 4) live after ht: out of the probe loop (cold), so that the loop
+ * keeps its registers; the tables are rarely visited */
+static LZ6HC2_COLD u32 LZ6HC2_fast_lt(LZ6HC2_cctx* w, const u8* s, size_t n, const int hlog, size_t ip) {
+    u32* const lt = w->ht + ((size_t)1 << hlog); const int ltlog = LZ6HC2_fltlog(n);
+    const u64 g = LZ6HC2_rdle64(s + ip) * 0x9E3779B97F4A7C15ull;
+    const u32 li = (u32)(g >> (64 - ltlog)), lg = (u32)(g >> 24) & LZ6HC2_TAGM;
+    u32 e = lt[li]; lt[li] = (u32)ip | lg;
+    if ((e & LZ6HC2_TAGM) == lg && (e &= 0xFFFFFFu) != 0 && LZ6HC2_rd64(s + e) == LZ6HC2_rd64(s + ip)
+        && 8 + LZ6HC2_count(s + ip + 8, s + e + 8, s + n) >= LZ6HC2_FLTMIN) return (u32)(ip - e);
+    return 0;
+}
+/* at an anchor while skipping by span bytes: look up min(span, LZ6HC2_FGRID) positions from ip (a copy of grid-inserted
+ * data has one of its original's grid points in every LZ6HC2_FGRID of them: since anchors come once in 2^LZ6HC2_FAK
+ * probes, i.e. once in about span << LZ6HC2_FAK bytes, a copy is caught about once in LZ6HC2_FGRID << LZ6HC2_FAK bytes
+ * whatever the step, for one lookup in 2^LZ6HC2_FAK bytes); on a hit return the offset and its position in *qp; otherwise insert the grid
+ * points of [*gcur, ip] and move *gcur past ip */
+static LZ6HC2_COLD u32 LZ6HC2_fast_gt(LZ6HC2_cctx* w, const u8* s, size_t n, const int hlog, size_t ip, size_t span, size_t* gcur, size_t* qp) {
+    u32* const gt = w->ht + ((size_t)1 << hlog) + ((size_t)1 << LZ6HC2_fltlog(n)); const int gtlog = LZ6HC2_dltlog(n);
+    const size_t nq = span < LZ6HC2_FGRID ? span : LZ6HC2_FGRID, qe = ip + nq < n - 24 ? ip + nq : n - 24;
+    size_t q, gp;
+    for (q = ip; q < qe; q++) {
+        const u64 g = LZ6HC2_rdle64(s + q) * 0x9E3779B97F4A7C15ull;
+        const u32 e = gt[g >> (64 - gtlog)], ep = e & 0xFFFFFFu;
+        if (!((e ^ (u32)(g >> 24)) & LZ6HC2_TAGM) && ep && ep < q && LZ6HC2_rd64(s + ep) == LZ6HC2_rd64(s + q)
+            && 8 + LZ6HC2_count(s + q + 8, s + ep + 8, s + n) >= LZ6HC2_FGMIN) { *qp = q; return (u32)(q - ep); }
+    }
+    for (gp = (*gcur + LZ6HC2_FGRID - 1) & ~(size_t)(LZ6HC2_FGRID - 1); gp <= ip; gp += LZ6HC2_FGRID) {
+        const u64 g2 = LZ6HC2_rdle64(s + gp) * 0x9E3779B97F4A7C15ull;
+        gt[g2 >> (64 - gtlog)] = (u32)gp | ((u32)(g2 >> 24) & LZ6HC2_TAGM);
+    }
+    *gcur = ip + 1;
+    return 0;
+}
 LZ6HC2_INLINE void LZ6HC2_fast_body(LZ6HC2_cctx* w, const u8* s, size_t n, const int hlog, const int hm, const int acc, const int mmin, const int fl) {
     u32* const ht = w->ht; const u8* const end = s + n;
     const size_t ilimit = n - 24;
-    size_t ip = 1, anchor = w->anchor;
+    size_t ip = 1, anchor = w->anchor, gcur = 1;   /* gcur: grid points below it are in the grid table (fl bit 4) */
     u32 r0 = w->rep0, r1 = w->rep1;
     u8 *tp = w->tp, *sp = w->sp, *lp = w->lp;
     size_t sbnext = w->sblen > n ? (size_t)-1 : w->sbstart + w->sblen;
@@ -54,6 +117,14 @@ LZ6HC2_INLINE void LZ6HC2_fast_body(LZ6HC2_cctx* w, const u8* s, size_t n, const
              * sub-block rollback restores reps of an earlier position) */
             if (LZ6HC2_rd32(s + ip - r0) == cur) { off = r0; ST(LZ6HC2_st_rep++); break; }
             if ((c & LZ6HC2_TAGM) == tag && ((c &= 0xFFFFFFu) != 0) && LZ6HC2_rd32(s + c) == cur) { off = (u32)(ip - c); ST(LZ6HC2_st_hit++); break; }
+            /* anchor (1 probe in 2^LZ6HC2_FAK); with the grid table also more often as the step grows (skipping) */
+            if ((fl & 8) && LZ6HC2_UNLIKELY((h & ((1u << LZ6HC2_FAK) - 1)) <= ((fl & 16) ? step >> LZ6HC2_FGSH : 0))) {
+                if ((off = LZ6HC2_fast_lt(w, s, n, hlog, ip)) != 0) break;
+                if ((fl & 16) && fip - ip >= LZ6HC2_FGSTEP) {   /* skipping: grid table (rides on the anchor, so the
+                                                                  * probe loop itself pays nothing) */
+                    size_t q; if ((off = LZ6HC2_fast_gt(w, s, n, hlog, ip, fip - ip, &gcur, &q)) != 0) { ip = q; break; }
+                }
+            }
         }
         u32 ml = 4 + LZ6HC2_count(s + ip + 4, s + ip + 4 - off, end);
         {   /* backward extension, at most min(ip - anchor, ip - off) bytes: 8 at a time, then bytewise */
@@ -103,7 +174,7 @@ out:
 /* specialised copies (hlog, hmin, accel, fl) for the level table (lz6hc2_enc.c); mmin 4 (the nice field is 0 there).
  * Any other parameter set runs the generic copy (same output, slower). */
 #ifndef LZ6HC2_FAST_SPECS
-#define LZ6HC2_FAST_SPECS(X) X(12,5,4,129) X(13,6,2,133) X(13,5,1,133)
+#define LZ6HC2_FAST_SPECS(X) X(12,5,4,153) X(13,6,2,157) X(13,5,1,141)
 #endif
 #define LZ6HC2_FX(H, M, A, F) static LZ6HC2_NOINLINE void LZ6HC2_fast_##H##_##M##_##A##_##F(LZ6HC2_cctx* w, const u8* s, size_t n) { LZ6HC2_fast_body(w, s, n, H, M, A, 4, F); }
 LZ6HC2_FAST_SPECS(LZ6HC2_FX)

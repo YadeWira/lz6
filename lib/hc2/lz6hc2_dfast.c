@@ -10,11 +10,25 @@
  * Experiments: LZ6HC2_P with strat 4 uses pen as flags: bit 0 lite lazy probe, bit 1 no second insertion after a
  * match, bit 2 no rep1 test at the main probe, bits 3-4 / 5-6: the hmin-byte / 8-byte table has 2^(hlog - x) slots,
  * bit 7: insert every position of a match (instead of two), bits 8-10 / 11 (v9): a candidate at an offset >= 2^17 (2^16 with
- * bit 11) loses 4 * (bits 8-10) / 16 byte of gain (decode cost: the copy misses the L2 cache; DF_FARP).
+ * bit 11) loses 4 * (bits 8-10) / 16 byte of gain (decode cost: the copy misses the L2 cache; DF_FARP),
+ * bit 12 (2.3, L4-6): grid table. Where the probes skip (no match, step >= DF_GSTEP or at its cap), the positions that are multiples of
+ * DF_GRID in the skipped stretch go into a table of 2^LZ6HC2_dltlog(n) entries (8-byte hash) after ht, and each such
+ * probe looks itself up there; a candidate of DF_GMIN bytes or more is taken. A copy of skipped data (random or
+ * compressed data repeated megabytes later, which the tables of L4-5 have forgotten) meets the grid point of its
+ * original in about one probe in DF_GRID, then rep0 follows it.
  * clog is unused. */
 #include "lz6hc2_common.h"
 
 #define DF_PRIME 0xCF1BBCDCB7A56463ull
+#ifndef DF_GRID
+#define DF_GRID 64
+#endif
+#ifndef DF_GSTEP
+#define DF_GSTEP 16
+#endif
+#ifndef DF_GMIN
+#define DF_GMIN 256
+#endif
 /* tag: the 8 hash bits just below the index bits (bits 24..31 of the entry). (The core took bits 48..55, which are
  * index bits for hlog >= 9, so its tag never rejected a candidate.) */
 #define DF_TAG(h, hlog) ((u32)((h) >> (32 - (hlog))) & LZ6HC2_TAGM)
@@ -116,6 +130,7 @@ LZ6HC2_INLINE void df_ins(df_st* t, u32 p, const int lg, const int sg, const int
 LZ6HC2_INLINE void df_body(LZ6HC2_cctx* w, const u8* s, size_t n, const int hlog, const int hm, const int lazy, const int acc,
                          const u32 cap, const u32 nice, const int fl) {
     df_st t; t.htl = w->ht; t.hts = w->ch; t.s = s; t.end = s + n; t.r0 = w->rep0; t.r1 = w->rep1;
+    u32* const gt = w->ht + ((size_t)1 << hlog); const int gtlog = LZ6HC2_dltlog(n);   /* grid table (fl bit 12) */
     const int lite = fl & DF_LITE, ins2 = !(fl & DF_NOINS2), rep1 = !(fl & DF_NOREP1), insall = fl & 128;
     const int sg = hlog - ((fl >> 3) & 3), lg = hlog - ((fl >> 5) & 3);   /* short / long table logs */
     u32 ip = 1, anchor = 0;
@@ -126,12 +141,27 @@ LZ6HC2_INLINE void df_body(LZ6HC2_cctx* w, const u8* s, size_t n, const int hlog
         { const u32 q = ip + step < ilimit ? ip + step : ip + 1; const u64 v1 = LZ6HC2_rdle64(s + q);   /* prefetch the slots of the next probe */
           __builtin_prefetch(&t.htl[(v1 * DF_PRIME) >> (64 - lg)]); __builtin_prefetch(&t.hts[((v1 << (64 - 8 * hm)) * DF_PRIME) >> (64 - sg)]); }
         df_m m; int bg = df_probe(&t, ip, anchor, &m, lg, sg, hm, 0, rep1, fl);
-        if (bg <= 0) { ip += step; continue; }
+        if (bg <= 0) {
+            if ((fl & 4096) && (step >= DF_GSTEP || step == cap + 1)) {   /* grid table: look ip up, insert the grid points it skips */
+                const u64 v = LZ6HC2_rdle64(s + ip), g = v * 0x9E3779B97F4A7C15ull;
+                const u32 e = gt[g >> (64 - gtlog)];
+                if (!((e ^ (u32)(g >> 24)) & LZ6HC2_TAGM) && (e & 0xFFFFFFu) && LZ6HC2_rd64(s + (e & 0xFFFFFFu)) == LZ6HC2_rd64(s + ip)) {
+                    const u32 o = ip - (e & 0xFFFFFFu), l = 8 + LZ6HC2_count(s + ip + 8, s + ip + 8 - o, t.end);
+                    if (l >= DF_GMIN && o != t.r0) { m.len = l; m.off = o; m.kind = df_okind(o, t.r1); goto df_emit; }
+                }
+                { u32 gp = (ip + DF_GRID - 1) & ~(u32)(DF_GRID - 1);
+                  for (; gp < ip + step && gp < ilimit; gp += DF_GRID) {
+                      const u64 g2 = LZ6HC2_rdle64(s + gp) * 0x9E3779B97F4A7C15ull;
+                      gt[g2 >> (64 - gtlog)] = gp | ((u32)(g2 >> 24) & LZ6HC2_TAGM); } }
+            }
+            ip += step; continue;
+        }
         for (int i = 0; i < lazy && ip + 1 < ilimit && m.len < nice; i++) {
             df_m m2; int g2 = df_probe(&t, ip + 1, anchor, &m2, lg, sg, hm, lite, rep1, fl);
             if (g2 > bg + 16) { m = m2; bg = g2; ip++; } else break;
         }
         /* extend backwards (not into a rep0's mandatory literal, not before the block); the kind stays the same */
+    df_emit:
         { u32 lo = anchor + (m.kind == LZ6HC2_K_REP0); if (lo < m.off) lo = m.off;
           while (ip > lo && s[ip - 1] == s[ip - 1 - m.off]) { ip--; m.len++; } }
         df_put(w, s, ip, m.len, m.off, m.kind);
@@ -150,7 +180,8 @@ LZ6HC2_INLINE void df_body(LZ6HC2_cctx* w, const u8* s, size_t n, const int hlog
     if (p->hlog == H && p->hmin == M && p->lazy == LZ && p->accel == A && p->depth == C && p->nice == N && p->pen == F) { \
         DF_NAME(H, M, LZ, A, C, N, F)(w, s, n); return; }
 #define DF_LIST(X) X(17, 4, 1, 3, 32, 12, 23) X(17, 4, 1, 3, 32, 64, 5) X(18, 4, 1, 7, 8, 64, 128) X(19, 4, 2, 7, 8, 64, 128) \
-    X(22, 4, 2, 7, 8, 64, 1152)   /* levels 4, 5, 6, 7, 8 (v9: L8 hlog 22, far penalty 1 byte at >= 128 KiB, flags 128 | 4 << 8) */
+    X(22, 4, 2, 7, 8, 64, 1152) X(17, 4, 1, 3, 32, 12, 4119) X(17, 4, 1, 3, 32, 64, 4101) X(18, 4, 1, 7, 8, 64, 4224) \
+    /* levels 4, 5, 6, 7, 8 (2.3: L4, L5 and L6 are the last three, pen + 4096 = grid table) (v9: L8 hlog 22, far penalty 1 byte at >= 128 KiB, flags 128 | 4 << 8) */
 DF_LIST(DF_DEF)
 
 /* n <= 16 MB (the driver falls back to strat 0 above) */
