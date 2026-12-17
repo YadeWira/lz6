@@ -53,21 +53,25 @@ Levels 1-15 and `--fast[=N]` (the fast tier) select the seq engine (14 and 15 wr
 
 `-T#` sets the worker threads (`0` = one per core, default `1`). Seq blocks are self-contained, so the command line compresses and decodes them on an ordered pool and writes them back in input order: **the compressed file is byte-for-byte what one thread writes**, and any `.lz6` file decodes with any `-T`. There is no format change.
 
-Silesia.tar (212 MB, one file), wall time of the command line, best of 3 (one run for the compression at `-8` and `-13`), one thread on CPU 0 against 16 threads on CPUs 0-15 (distinct cores of one socket) of a shared machine, v2.0.2 tree, 2026-11-12. The output of 16 threads is byte-identical to the one of one thread in every row:
+Silesia.tar (212 MB, one file), wall time of the command line, best of 3 (one run for the compression at `-8`, `-13`, `-14` and `--hc -15`), one thread on CPU 0 against 16 threads on CPUs 0-15 (distinct cores of one socket), each run on a quiet machine, v2.2.0 release binary, 2026-12-17. The output of 16 threads is byte-identical to the one of one thread in every row:
 
 | level | size | 1 thread | 16 threads | speed-up | decode, 1 -> 16 threads |
 |---|---:|---:|---:|---:|---:|
-| `-13 -B5` | 24.95% | 200.4 s | 33.9 s | 5.9x | 648 -> 1,300 MB/s |
-| `-8 -B5` | 25.58% | 42.2 s | 9.28 s | 4.5x | 631 -> 1,218 MB/s |
-| `-3 -B5` | 27.39% | 6.08 s | 1.40 s | 4.3x | 660 -> 1,240 MB/s |
-| `-1 -B5` | 28.83% | 4.19 s | 1.13 s | 3.7x | 642 -> 1,262 MB/s |
-| `--fast=2 -B5` | 32.85% | 1.86 s | 0.56 s | 3.3x | 620 -> 1,300 MB/s |
-| `-3` (default block) | 27.14% | 6.50 s | 2.18 s | 3.0x | 673 -> 1,039 MB/s |
-| `-1` (default block) | 28.17% | 4.25 s | 1.52 s | 2.8x | 609 -> 1,081 MB/s |
+| `-14 -B5` | 23.99% | 205.0 s | 33.1 s | 6.2x | 109 -> 604 MB/s |
+| `-13 -B5` | 24.61% | 160.5 s | 28.3 s | 5.7x | 662 -> 1,376 MB/s |
+| `-8 -B5` | 25.09% | 46.3 s | 9.69 s | 4.8x | 648 -> 1,442 MB/s |
+| `-3 -B5` | 27.24% | 6.54 s | 1.38 s | 4.7x | 646 -> 1,376 MB/s |
+| `-1 -B5` | 28.60% | 4.54 s | 1.05 s | 4.3x | 638 -> 1,367 MB/s |
+| `--fast=2 -B5` | 32.69% | 1.99 s | 0.54 s | 3.7x | 614 -> 1,394 MB/s |
+| `-3` (default block) | 26.98% | 7.00 s | 2.26 s | 3.1x | 616 -> 1,164 MB/s |
+| `-1` (default block) | 27.94% | 4.63 s | 1.47 s | 3.1x | 607 -> 1,146 MB/s |
+| `--hc -15 -B5` | 29.69% | 79.2 s | 11.7 s | 6.7x | 1,029 -> 1,413 MB/s |
+| `--hc -9 -B5` | 33.68% | 6.61 s | 1.31 s | 5.0x | 1,044 -> 1,606 MB/s |
+| `--hc -1 -B5` | 52.26% | 0.46 s | 0.28 s | 1.6x | 1,070 -> 1,197 MB/s |
 
-The decode column is whole-process wall time (read, page faults, checksum), so it is below the in-process library numbers of [Benchmarks](#benchmarks).
+The decode column is whole-process wall time (read, page faults, checksum), so it is below the in-process library numbers of [Benchmarks](#benchmarks); for `--hc` that fixed cost is most of the time.
 
-Each thread works on one block, so the speed-up is bounded by the number of blocks: on large inputs the seq levels default to `-B7` (blocks up to 256MB, chosen for ratio), and `-B5` or `-B4` make more blocks for 0.6-0.8 points of ratio (`-1`: 28.17% default, 28.83% `-B5`) and a better speed-up (details in the [wiki](https://github.com/YadeWira/lz6/wiki/Benchmarks)).
+Each thread works on one block, so the speed-up is bounded by the number of blocks: on large inputs the seq levels default to `-B7` (blocks up to 256MB, chosen for ratio), and `-B5` or `-B4` make more blocks for 0.6-0.8 points of ratio (`-1`: 27.94% default, 28.60% `-B5`) and a better speed-up (details in the [wiki](https://github.com/YadeWira/lz6/wiki/Benchmarks)).
 
 - Compression is threaded for the seq levels (`-1` to `-15`, `--fast`) and for `--hc` (hc v2 blocks are independent; for both the command line starts fewer threads when they would need more than half the physical memory, 1.5 GB in a 32-bit build); `--hc1` and `-0` compress on one thread (their output depends on the context that compresses a block). Decompression is threaded for every codec.
 - Memory grows with `-B` and `-T` (about two blocks per thread, plus the compressor's tables).
@@ -93,25 +97,29 @@ Windows (mingw-w64 cross-compile from Linux, or MSVC):
 
 ## Benchmarks
 
-One thread, memory to memory, per file, on 2x Xeon E5-2697A v4 with one core pinned (CPU 44) and the machine otherwise idle (the [lzbench] harness, two passes in opposite order, best of both, 2026-10-28, lz6 rows 2026-11-12; zpaq, zpaqfranz and RAR through their command lines, whole process, 2026-10-19). The 12 files of Silesia (212 MB) and the 7 files of AIT A, B, C, E, F, G, H (11 MB; file D, glibc `random()` output that lz6 regenerates from its seed, is left out). The competitors are uf-lzma2 v1.6.3, xz 5.8.3 (liblzma, `xz -9`), LZMA SDK 26.01 (`lzma -9`), fast-lzma2 1.0.1, zpaq 7.15, zpaqfranz and RAR 7.23 (`-m5`, closed source). lz6 is the v2.0.2 tree.
+One thread, memory to memory, per file, on 2x Xeon E5-2697A v4 with one core pinned (CPU 44) and the machine otherwise idle (the [lzbench] harness, two passes in opposite order, best of both, 2026-12-16/17; zpaq, zpaqfranz and RAR through their command lines, whole process, 2026-10-19). The 12 files of Silesia (212 MB) and the 7 files of AIT A, B, C, E, F, G, H (11 MB; file D, glibc `random()` output that lz6 regenerates from its seed, is left out). The competitors are uf-lzma2 v1.6.3, xz 5.8.3 (liblzma, `xz -9`), LZMA SDK 26.01 (`lzma -9`), fast-lzma2 1.0.1, zpaq 7.15, zpaqfranz and RAR 7.23 (`-m5`, closed source). lz6 is v2.2.0; `--hc` rows are hc v2 in blocks of 16 MiB.
 
-| codec | Silesia | dec MB/s | AIT (7 files) | dec MB/s |
-|---|---:|---:|---:|---:|
-| **lz6 -13** | **24.18%** | **1,045** | **44.90%** | **1,057** |
-| **lz6 -1** | **27.91%** | **994** | **46.21%** | **1,086** |
-| xz -9 (LZMA2) | 23.02% | 114 | 45.92% | 57 |
-| lzma -9 | 23.00% | 86 | 46.00% | 44 |
-| fast-lzma2 -10 | 22.97% | 88 | 45.50% | 41 |
-| uf-lzma2 -10 | 22.97% | 123 | 45.50% | 56 |
-| uf-lzma2 -11 | 22.88% | 122 | 44.13% | 56 |
-| RAR -m5 | 25.07% | 159 (process) | 48.62% | 71 (process) |
-| zpaq -m5 / zpaqfranz -m5 | 18.45% | 0.35 | 40.79% | 0.36 |
+| codec | Silesia | enc MB/s | dec MB/s | AIT (7 files) | dec MB/s |
+|---|---:|---:|---:|---:|---:|
+| **lz6 -15** | **22.23%** | **0.16** | **116** | **43.30%** | **78** |
+| **lz6 -14** | **23.38%** | **0.87** | **125** | **43.82%** | **99** |
+| **lz6 -13** | **23.86%** | **1.1** | **1,032** | **44.80%** | **1,092** |
+| **lz6 -1** | **27.70%** | **53** | **963** | **46.16%** | **1,087** |
+| **lz6 --hc -15** | **29.48%** | **2.7** | **2,158** | **58.68%** | **2,350** |
+| **lz6 --hc -1** | **52.26%** | **670** | **2,340** | **76.00%** | **2,934** |
+| xz -9 (LZMA2) | 23.02% | 2.6 | 112 | 45.92% | 56 |
+| lzma -9 | 23.00% | 2.7 | 86 | 46.00% | 44 |
+| fast-lzma2 -10 | 22.97% | 3.9 | 88 | 45.50% | 40 |
+| uf-lzma2 -10 | 22.97% | 3.9 | 120 | 45.50% | 55 |
+| uf-lzma2 -11 | 22.88% | 1.3 | 121 | 44.13% | 54 |
+| RAR -m5 | 25.07% | | 159 (process) | 48.62% | 71 (process) |
+| zpaq -m5 / zpaqfranz -m5 | 18.45% | | 0.35 | 40.79% | 0.36 |
 
-lz6 `-13` decodes 8-12x faster than the LZMA family on Silesia (18-26x on AIT) at a size about 5% larger (24.18% against 23.02% for xz -9); on AIT it is smaller than xz, lzma, RAR, fast-lzma2 and uf-lzma2 -10 (uf-lzma2 -11 reaches 44.13%). RAR -m5 is 3.7% larger than `-13` on Silesia and 3.7 points behind on AIT (its decode figure is whole-process wall clock, not comparable with the in-memory ones). zpaq -m5 is 19-26% smaller than the rest and about 3,000x slower to decode. Entry level: `-1` (27.91%) against `xz -1` (27.70%, 17 MB/s encode, 97 decode): 0.8% bigger, 3.5x the encode speed and 10x the decode speed.
+lz6 `-15` is the smallest of the table after zpaq on both sets (22.23% against 22.88% for uf-lzma2 -11 and 23.02% for xz -9) and decodes about as fast as xz on Silesia and faster on AIT, but compresses at 0.16 MB/s; `-14` is in between. lz6 `-13` decodes 8-12x faster than the LZMA family on Silesia (19-27x on AIT) at a size 3.6% larger than xz -9 (23.86% against 23.02%); on AIT it is smaller than xz, lzma, RAR, fast-lzma2 and uf-lzma2 -10 (uf-lzma2 -11 reaches 44.13%). RAR -m5 is 5% larger than `-13` on Silesia and 3.8 points behind on AIT (its decode figure is whole-process wall clock, not comparable with the in-memory ones). zpaq -m5 is 17-26% smaller than the rest on Silesia (6-16% on AIT) and about 3,000x slower to decode. `--hc` gives up ratio for decoding at 2-3 GB/s, twice the speed of the seq levels. Entry level: `-1` (27.70%) against `xz -1` (27.70%, 17 MB/s encode, 97 decode, measured 2026-10-28): the same size, 3x the encode speed and 10x the decode speed.
 
 Through the command line a file is cut into blocks by content (`-B7` for big files), so the size of a big file can differ from the one-block library figure: see the CLI sizes in [Multithreading](#multithreading).
 
-The encode side is the price: `-13` compresses at about 0.9 MB/s (`-1` at 59 MB/s; xz -9 at 2.7). The tables against zstd, lizard, misa77, lz4 and lz5 (where lz6 decodes 1.1-1.4x faster than zstd at the same ratio from `--fast=1` up), every level, the per-version comparisons and the per-file figures are in the wiki's [Benchmarks](https://github.com/YadeWira/lz6/wiki/Benchmarks) page, [bakeoff/VS_LZMA_ZPAQ.md](bakeoff/VS_LZMA_ZPAQ.md) and [bakeoff/COMPETITORS.md](bakeoff/COMPETITORS.md). Decoding also scales with `-T` (see [Multithreading](#multithreading)).
+The encode side is the price: `-13` compresses at about 1.1 MB/s (`-1` at 53 MB/s; xz -9 at 2.6). Levels 1-8 compress 2-6% slower than in v2.0.2 and `-13` 26-30% faster, for output 0.1-1.8% smaller (same session, wiki). The tables against zstd, lizard, misa77, lz4 and lz5 (where lz6 decodes 1.1-1.4x faster than zstd at the same ratio from `--fast=1` up), every level, the per-version comparisons and the per-file figures are in the wiki's [Benchmarks](https://github.com/YadeWira/lz6/wiki/Benchmarks) page, [bakeoff/VS_LZMA_ZPAQ.md](bakeoff/VS_LZMA_ZPAQ.md) and [bakeoff/COMPETITORS.md](bakeoff/COMPETITORS.md). Decoding also scales with `-T` (see [Multithreading](#multithreading)).
 
 ## Documentation
 
