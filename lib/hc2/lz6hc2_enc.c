@@ -21,7 +21,10 @@
  * of Silesia and ~0.3-0.5% of AIT (v9 integ NOTES.md).
  * v10 (D3): L13-15 use clog 24, a binary tree over the whole 16 MiB block (with clog 23 they saw just under 8 MiB back,
  * while L4-12 reach the whole block: a repeat 8-16 MiB back made L13 up to 2x larger than L12). The tree is sized to the
- * block (LZ6HC2_ws), so blocks up to 8 MiB allocate what clog 23 did and produce the same output. */
+ * block (LZ6HC2_ws), so blocks up to 8 MiB allocate what clog 23 did and produce the same output.
+ * 2.3: L11-12 add a second 4-way bucket table on an 8-byte hash (strat 7 pen bit 8): Silesia -1.8% / -1.5%, AIT -0.3%,
+ * text (webster + dickens) -4% / -3%, compression time 0.91 / 0.89 of lz5-ex 1.5.6 at the same level on Silesia, decode
+ * speed unchanged (measured 2026-12-17 on one core, thread CPU time). L12 also drops its 2^22 long table (hlog 22 -> 20), which ran the generic instance. */
 static const LZ6HC2_params LZ6HC2_levels[LZ6HC2_MAX_CLEVEL + 1] = {
     /* strat hlog clog depth nice accel lazy pen hmin   sblog rawrel rawseq */
     { 0, 12,  0,  130,    0,   4, 0,   0, 5,   17, 0, 0 },
@@ -35,8 +38,8 @@ static const LZ6HC2_params LZ6HC2_levels[LZ6HC2_MAX_CLEVEL + 1] = {
     { 4, 22,  0,    8,   64,   7, 2, 1152, 4,  15, 0, 16 },  /* 8  (v9 t_hi: hlog 22, far-match penalty: pen = flags 128 | 4 << 8) */
     { 7, 20, 22,    2,   20,  12, 1,  16, 4,   17, 0, 0 },   /* 9  strat 7: lz6hc2_mid.c (v9 t_mid; integ: nice 20, no far price) */
     { 7, 20, 22,    4,   32,  12, 4,  16, 4,   17, 0, 0 },   /* 10 (integ: nice 32, no far price) */
-    { 7, 20, 22,    4,   64,  12, 8,  16, 4,   17, 0, 0 },   /* 11 (integ: no far price) */
-    { 7, 22, 22,    4,   64,  12, 16,  16, 4,  17, 0, 0 },   /* 12 (integ: no far price) */
+    { 7, 20, 22,    3,   48,  12, 8, 272, 4,   17, 0, 0 },   /* 11 (2.3: second bucket table, pen 16 | 256; was depth 4, nice 64, pen 16) */
+    { 7, 20, 22,    4,   64,  12, 12, 272, 4,  17, 0, 0 },   /* 12 (2.3: second bucket table; was hlog 22, lazy 16, pen 16) */
     { 6, 21, 24,   16,   64,   0, 0,  76, 5,   17, 0, 0 },   /* 13 strat 6 (v9 t_hi; was strat 5): pen 12 | profile 1 << 6 */
     { 6, 22, 24,   24,  128,   0, 0, 136, 5,   17, 0, 0 },   /* 14 strat 6: lz6hc2_opt.c (v9 t_hi: pen 8 | profile 2 << 6) */
     { 6, 22, 24,  128,  512,   0, 1, 200, 5,   17, 0, 0 },   /* 15 (v9 t_hi: pen 8 | profile 3 << 6) */

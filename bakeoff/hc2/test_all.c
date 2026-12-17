@@ -41,7 +41,7 @@ int main(int argc, char** argv) {
                 p.hlog = 10 + (int)(rnd() % 13); p.clog = 10 + (int)(rnd() % 15);
                 p.depth = 1 + (int)(rnd() % 40); p.nice = 4 + (int)(rnd() % 300);
                 p.accel = (int)(rnd() % 17); p.lazy = (int)(rnd() % (p.strat == 5 || p.strat >= 7 ? 65 : 3));
-                p.pen = (int)(rnd() % (p.strat == 4 || p.strat >= 6 ? 256 : 40));   /* strat 6: pen bits 6-7 = decode-cost profiles 0-3 (v9 t_hi) */ if (p.strat == 0) p.depth = 1 + (int)(rnd() % 256); p.hmin = 4 + (int)(rnd() % 5);
+                p.pen = (int)(rnd() % (p.strat == 7 ? 512 : p.strat == 4 || p.strat >= 6 ? 256 : 40));   /* strat 6: pen bits 6-7 = decode-cost profiles 0-3 (v9 t_hi); strat 7: bit 8 = second bucket table (2.3) */ if (p.strat == 0) p.depth = 1 + (int)(rnd() % 256); p.hmin = 4 + (int)(rnd() % 5);
                 p.sblog = rnd() % 3 ? 17 : (rnd() % 2 ? 0 : 10); p.rawrel = (int)(rnd() % 40); p.rawseq = (int)(rnd() % 40);
             }
             size_t cap = LZ6HC2_bound(n); u8* d = malloc(cap); u8* y = malloc(n ? n : 1);
