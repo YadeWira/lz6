@@ -57,8 +57,8 @@ unsigned long long LZ6HC2_st_probe, LZ6HC2_st_rep, LZ6HC2_st_hit, LZ6HC2_st_rej,
 #define LZ6HC2_FGSTEP 16
 #endif
 #define LZ6HC2_FGMIN 256
-#ifndef LZ6HC2_FLTMIN
-#define LZ6HC2_FLTMIN 32
+#ifndef LZ6HC2_FLTMIN   /* 48: with 32, AIT B grew 266 bytes at L1 against 2.2.0 (short far matches displaced near ones) */
+#define LZ6HC2_FLTMIN 48
 #endif
 /* the long and grid tables (scan flags bits 3 and 4) live after ht: out of the probe loop (cold), so that the loop
  * keeps its registers; the tables are rarely visited */
