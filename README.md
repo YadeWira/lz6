@@ -17,7 +17,9 @@ It started as a fork of [LZ5 v1.5] (itself a LZ4 derivative) and grew into its o
 - **x86 branch filter** — CALL/JMP `rel32` operands are converted to absolute addresses on detected code ranges, only where a trial shows it pays (Silesia `ooffice`, a Windows DLL: 44.4% -> 38.2% at level 15).
 - **Multithreaded command line** — `-T#` runs blocks on a worker pool for compression (the seq levels and `--fast`) and decompression (any frame). The output is identical at any thread count (see [Multithreading](#multithreading)).
 
-Current release: **v2.2.0** ([releases](https://github.com/YadeWira/lz6/releases): static Linux x86-64, win64 and win32 binaries).
+Current release: **v2.3.0** ([releases](https://github.com/YadeWira/lz6/releases): static Linux x86-64, win64 and win32 binaries).
+
+New in v2.3.0: `--hc` is smaller at levels 1-5, 11 and 12 with no format change (Silesia -1.8% and -1.5% at `--hc -11` and `-12`, text -3% to -5%), and its fast levels no longer lose repeats that lie megabytes back in a block (a repeat of random data inside a 16 MiB block costs at most 30 bytes, where 2.2.0 stored up to 12.6 MB). Decoding speed is unchanged; compression takes 6% to 14% longer at those levels, still less than lz5-ex 1.5.6. Every other mode writes the same bytes as v2.2.0, and both versions read each other's files. Details in [NEWS](NEWS).
 
 New in v2.2.0: `--hc` writes **hc v2**, a new block format for decoding speed (smaller than lz5-ex 1.5.6 at every level on Silesia and AIT, and decoded more than twice as fast as seq `-1` on both totals, in memory); the old codec is `--hc1`. Seq levels **`-14` and `-15`** are new: adaptive range-coded blocks, 2.0% and 6.8% smaller than `-13` on Silesia, decoded at LZMA speed (around 90 MB/s). Levels 1-13 are 0.4% to 1.8% smaller on Silesia than in v2.1.0 at the same decoding speed. lz6 2.2 reads every older file; older versions refuse `--hc`, `-14` and `-15` files with a header error. Details in [NEWS](NEWS).
 
@@ -53,7 +55,7 @@ Levels 1-15 and `--fast[=N]` (the fast tier) select the seq engine (14 and 15 wr
 
 `-T#` sets the worker threads (`0` = one per core, default `1`). Seq blocks are self-contained, so the command line compresses and decodes them on an ordered pool and writes them back in input order: **the compressed file is byte-for-byte what one thread writes**, and any `.lz6` file decodes with any `-T`. There is no format change.
 
-Silesia.tar (212 MB, one file), wall time of the command line, best of 3 (one run for the compression at `-8`, `-13`, `-14` and `--hc -15`), one thread on CPU 0 against 16 threads on CPUs 0-15 (distinct cores of one socket), each run on a quiet machine, v2.2.0 release binary, 2026-12-17. The output of 16 threads is byte-identical to the one of one thread in every row:
+Silesia.tar (212 MB, one file), wall time of the command line, best of 3 (one run for the compression at `-8`, `-13`, `-14` and `--hc -15`), one thread on CPU 0 against 16 threads on CPUs 0-15 (distinct cores of one socket), each run on a quiet machine, v2.2.0 release binary (the `--hc -1` row: v2.3.0), 2026-12-17. The output of 16 threads is byte-identical to the one of one thread in every row:
 
 | level | size | 1 thread | 16 threads | speed-up | decode, 1 -> 16 threads |
 |---|---:|---:|---:|---:|---:|
@@ -67,7 +69,7 @@ Silesia.tar (212 MB, one file), wall time of the command line, best of 3 (one ru
 | `-1` (default block) | 27.94% | 4.63 s | 1.47 s | 3.1x | 607 -> 1,146 MB/s |
 | `--hc -15 -B5` | 29.69% | 79.2 s | 11.7 s | 6.7x | 1,029 -> 1,413 MB/s |
 | `--hc -9 -B5` | 33.68% | 6.61 s | 1.31 s | 5.0x | 1,044 -> 1,606 MB/s |
-| `--hc -1 -B5` | 52.26% | 0.46 s | 0.28 s | 1.6x | 1,070 -> 1,197 MB/s |
+| `--hc -1 -B5` | 52.17% | 0.50 s | 0.28 s | 1.8x | 1,087 -> 1,385 MB/s |
 
 The decode column is whole-process wall time (read, page faults, checksum), so it is below the in-process library numbers of [Benchmarks](#benchmarks); for `--hc` that fixed cost is most of the time.
 
@@ -97,7 +99,7 @@ Windows (mingw-w64 cross-compile from Linux, or MSVC):
 
 ## Benchmarks
 
-One thread, memory to memory, per file, on 2x Xeon E5-2697A v4 with one core pinned (CPU 44) and the machine otherwise idle (the [lzbench] harness, two passes in opposite order, best of both, 2026-12-16/17; zpaq, zpaqfranz and RAR through their command lines, whole process, 2026-10-19). The 12 files of Silesia (212 MB) and the 7 files of AIT A, B, C, E, F, G, H (11 MB; file D, glibc `random()` output that lz6 regenerates from its seed, is left out). The competitors are uf-lzma2 v1.6.3, xz 5.8.3 (liblzma, `xz -9`), LZMA SDK 26.01 (`lzma -9`), fast-lzma2 1.0.1, zpaq 7.15, zpaqfranz and RAR 7.23 (`-m5`, closed source). lz6 is v2.2.0; `--hc` rows are hc v2 in blocks of 16 MiB.
+One thread, memory to memory, per file, on 2x Xeon E5-2697A v4 with one core pinned (CPU 44) and the machine otherwise idle (the [lzbench] harness, two passes in opposite order, best of both, 2026-12-16/17; zpaq, zpaqfranz and RAR through their command lines, whole process, 2026-10-19). The 12 files of Silesia (212 MB) and the 7 files of AIT A, B, C, E, F, G, H (11 MB; file D, glibc `random()` output that lz6 regenerates from its seed, is left out). The competitors are uf-lzma2 v1.6.3, xz 5.8.3 (liblzma, `xz -9`), LZMA SDK 26.01 (`lzma -9`), fast-lzma2 1.0.1, zpaq 7.15, zpaqfranz and RAR 7.23 (`-m5`, closed source). lz6 is v2.2.0, except the `--hc -1` row: v2.3.0 (2026-12-17, same harness); `--hc` rows are hc v2 in blocks of 16 MiB.
 
 | codec | Silesia | enc MB/s | dec MB/s | AIT (7 files) | dec MB/s |
 |---|---:|---:|---:|---:|---:|
@@ -106,7 +108,7 @@ One thread, memory to memory, per file, on 2x Xeon E5-2697A v4 with one core pin
 | **lz6 -13** | **23.86%** | **1.1** | **1,032** | **44.80%** | **1,092** |
 | **lz6 -1** | **27.70%** | **53** | **963** | **46.16%** | **1,087** |
 | **lz6 --hc -15** | **29.48%** | **2.7** | **2,158** | **58.68%** | **2,350** |
-| **lz6 --hc -1** | **52.26%** | **670** | **2,340** | **76.00%** | **2,934** |
+| **lz6 --hc -1** | **52.16%** | **635** | **2,353** | **76.00%** | **2,930** |
 | xz -9 (LZMA2) | 23.02% | 2.6 | 112 | 45.92% | 56 |
 | lzma -9 | 23.00% | 2.7 | 86 | 46.00% | 44 |
 | fast-lzma2 -10 | 22.97% | 3.9 | 88 | 45.50% | 40 |

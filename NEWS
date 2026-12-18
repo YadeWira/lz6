@@ -19,6 +19,11 @@ v2.3.0
   No level is larger than in 2.2.0 on either group, and each level is smaller than the one before.
 - Memory of a compression context for 16 MiB blocks: 38 to 40 MiB at levels 1-6 (0.2 to 0.7 MiB more than 2.2.0, for the new tables), 78 MiB
   at level 12 (102 in 2.2.0); the other levels unchanged (41 MiB at 7, 69 at 8, 78 at 9-11, 174 at 13, 182 at 14-15).
+- Speeds in lzbench (one core, Silesia / AIT, 2.2.0 measured in the same session): decoding unchanged at every level (0.98 to 1.02 times);
+  compression 0.92 / 0.94 times 2.2.0's speed at -1, 0.93 / 0.94 at -2, 1.00 / 0.98 at -3, 0.96 to 0.99 at -4 to -6, 0.90 / 0.86 at -11
+  and 0.92 / 0.89 at -12. On data that does not compress, -1 and -2 compress 20% to 30% slower than in 2.2.0 (AIT A, stored: 3,600 MB/s
+  then, 2,500 to 2,900 now): the grid table works where the encoder skips. The command line with `--hc -1 -B5` on silesia.tar: 0.50 s on
+  one thread (0.45 s in 2.2.0), 0.28 s on 16, decoding as fast as 2.2.0.
 - Looked at and left out: decoding x-ray and AIT files A and G (image data, one sequence every 5 to 8 bytes) at twice the speed of seq -1
   needs storing them raw (Silesia +1.7%, AIT +4% at -9) and no decoder variant tried gained 3%; hc v2 already decodes them 1.2 to 1.7 times
   as fast as lz5-ex. Huffman-coded literals and tokens (a new format) would make hc v2 7% to 10% smaller and 25% to 35% slower to decode;
