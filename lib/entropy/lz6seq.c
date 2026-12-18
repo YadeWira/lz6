@@ -3303,7 +3303,9 @@ static size_t compress_normal_x(const char* src, size_t srcSize,
     int pfs2 = -1;   /* >= 0: the search (fullSearch) of the passes between the first parse and the last */
     if (sp) {
         passes = seq_refine_passes[level < 1 ? 1 : level > LZ6HC_MAX_CLEVEL ? LZ6HC_MAX_CLEVEL : level];
-        if (opt->rc) passes = opt->rc == 1 ? 2 : 4;
+        /* level 14: 2 passes; level 15 (rc 3): 4 with the adaptive-model prices, none with the seq prices (2.4: their
+         * re-parses never won a block on Silesia or AIT, where that parse wins through its lanes) */
+        if (opt->rc) passes = opt->rc == 1 ? 2 : rcprice ? 4 : 0;
 #ifdef LZ6_TUNING
         if (getenv("LZ6_SEQPRICE_PASSES")) passes = atoi(getenv("LZ6_SEQPRICE_PASSES"));
 #endif
@@ -4172,22 +4174,28 @@ static int block_is_noise(const uint8_t* src, size_t n)
 static size_t compress_seq_core(const char* src, size_t srcSize,
                                 char* dst, size_t dstCap, int level, const seq_opt_t* opt) {
     if (!src || !dst || dstCap < 64) return 0;
-    if (opt->rc == 2) {   /* level 15: both price models, the smaller block */
+    if (opt->rc == 2) {   /* level 15: the smallest of three codings of the block */
         seq_opt_t a = *opt, b = *opt;
         a.rc = b.rc = 3;
         a.rcprice = 0;
         b.rcprice = 1;
+        /* the seq parse priced with seq prices (it wins on images and records through its lanes) */
         size_t ra = compress_seq_core(src, srcSize, dst, dstCap, level, &a);
         char* const tmp = (char*)malloc(dstCap);
-        const size_t rb = tmp ? compress_seq_core(src, srcSize, tmp, dstCap, level, &b) : 0;
-        if (rb && (ra == 0 || rb < ra)) { memcpy(dst, tmp, rb); ra = rb; }
-        /* and the LZMA-style optimal parse, coded as it is parsed (lz6rcopt.h), with lc 4 pb 0, with lc 3 pb 2 and with the
-         * props picked on the first parse (RO_PICK_MAIN): Silesia -4.9%, AIT -1.2% under level 14 (with the lanes below) */
-        if (tmp) {
-            if (!code_tabs_ready) code_tabs_init();
-            static const rc_props_t pl[2] = { { 4, 0, 0 }, { 3, 0, 2 } };
-            const size_t rcx = rc_opt_best((const uint8_t*)src, srcSize, pl, 2, 273, 152, (uint8_t*)tmp, dstCap, RO_PICK_MAIN);
-            if (rcx && (ra == 0 || rcx < ra)) { memcpy(dst, tmp, rcx); ra = rcx; }
+        if (!tmp) return ra;
+        /* the LZMA-style optimal parse, coded as it is parsed (lz6rcopt.h), with lc 4 pb 0 and with the props picked on that
+         * parse (RO_PICK_MAIN): Silesia -4.9%, AIT -1.2% under level 14 (with the lanes below). 2.4: a third parse with lc 3
+         * pb 2 never won a block on Silesia or AIT (-24% time) */
+        if (!code_tabs_ready) code_tabs_init();
+        static const rc_props_t pl[1] = { { 4, 0, 0 } };
+        const size_t rcx = rc_opt_best((const uint8_t*)src, srcSize, pl, 1, 273, 152, (uint8_t*)tmp, dstCap, RO_PICK_MAIN);
+        /* the seq parse priced with the adaptive model: only when the first one came within 1/128 of the LZMA-style one
+         * (2.4: it never won elsewhere on Silesia or AIT; -15 takes 0.38 of the time on Silesia, 0.75 on AIT, same sizes) */
+        const int runb = rcx == 0 || ra == 0 || (unsigned long long)ra * 128 <= (unsigned long long)rcx * 129;
+        if (rcx && (ra == 0 || rcx < ra)) { memcpy(dst, tmp, rcx); ra = rcx; }
+        if (runb) {
+            const size_t rb = compress_seq_core(src, srcSize, tmp, dstCap, level, &b);
+            if (rb && (ra == 0 || rb < ra)) { memcpy(dst, tmp, rb); ra = rb; }
         }
         free(tmp);
         return ra;
