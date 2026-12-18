@@ -523,12 +523,12 @@ static int LZ6IO_effectiveThreads(unsigned long long fileSize, size_t blockSize)
 }
 
 /* hc v2 (--hc): memory of one compression context for blocks of blockSize bytes at a level, in bytes. Measured
- * (allocation per context, 16 MiB blocks): 37-41 MiB at levels 1-7, 69 MiB at 8, 78 MiB at 9-11, 102 MiB at 12,
+ * (allocation per context, 16 MiB blocks): 37-41 MiB at levels 1-7, 69 MiB at 8, 78 MiB at 9-12 (102 MiB at 12 before 2.3),
  * 174 MiB at 13, 182 MiB at 14-15. That is the stream buffers (about 2.34 x blockSize) plus the level's tables;
  * levels 13-15 add a match tree sized to the block (8 bytes x the block size rounded up to a power of 2). */
 static unsigned long long LZ6IO_hc2ContextMemory(int level, size_t blockSize)
 {
-    static const unsigned tablesMB[16] = { 1, 1, 1, 1, 1, 1, 2, 4, 32, 40, 40, 40, 64, 8, 16, 16 };
+    static const unsigned tablesMB[16] = { 1, 1, 1, 1, 1, 1, 2, 4, 32, 40, 40, 40, 40, 8, 16, 16 };
     unsigned long long m = (unsigned long long)blockSize * 7 / 3 + (64 << 10);
     if (level < 1) level = 1;
     if (level > 15) level = 15;

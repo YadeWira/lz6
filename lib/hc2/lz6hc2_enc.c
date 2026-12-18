@@ -38,10 +38,10 @@ static const LZ6HC2_params LZ6HC2_levels[LZ6HC2_MAX_CLEVEL + 1] = {
     { 4, 22,  0,    8,   64,   7, 2, 1152, 4,  15, 0, 16 },  /* 8  (v9 t_hi: hlog 22, far-match penalty: pen = flags 128 | 4 << 8) */
     { 7, 20, 22,    2,   20,  12, 1,  16, 4,   17, 0, 0 },   /* 9  strat 7: lz6hc2_mid.c (v9 t_mid; integ: nice 20, no far price) */
     { 7, 20, 22,    4,   32,  12, 4,  16, 4,   17, 0, 0 },   /* 10 (integ: nice 32, no far price) */
-    { 7, 20, 22,    3,   48,  12, 8, 272, 4,   17, 0, 0 },   /* 11 (2.3: second bucket table, pen 16 | 256; was depth 4, nice 64, pen 16) */
-    { 7, 20, 22,    4,   64,  12, 12, 272, 4,  17, 0, 0 },   /* 12 (2.3: second bucket table; was hlog 22, lazy 16, pen 16) */
-    { 6, 21, 24,   16,   64,   0, 0,  76, 5,   17, 0, 0 },   /* 13 strat 6 (v9 t_hi; was strat 5): pen 12 | profile 1 << 6 */
-    { 6, 22, 24,   24,  128,   0, 0, 136, 5,   17, 0, 0 },   /* 14 strat 6: lz6hc2_opt.c (v9 t_hi: pen 8 | profile 2 << 6) */
+    { 7, 20, 22,    4,   96,  12, 8, 272, 4,   17, 0, 0 },   /* 11 (2.4: depth 3 -> 4, nice 48 -> 96: repetitive text, nci -11%) (2.3: second bucket table, pen 16 | 256; was depth 4, nice 64, pen 16) */
+    { 7, 20, 22,    4,  128,  12, 12, 272, 4,  17, 0, 0 },   /* 12 (2.4: nice 64 -> 128) (2.3: second bucket table; was hlog 22, lazy 16, pen 16) */
+    { 6, 21, 24,   32,  192,   0, 0,  76, 5,   17, 0, 0 },   /* 13 strat 6 (v9 t_hi; was strat 5): pen 12 | profile 1 << 6 (2.4: depth 16 -> 32, nice 64 -> 192) */
+    { 6, 22, 24,   32,  256,   0, 0, 136, 5,   17, 0, 0 },   /* 14 strat 6: lz6hc2_opt.c (v9 t_hi: pen 8 | profile 2 << 6) (2.4: depth 24 -> 32, nice 128 -> 256) */
     { 6, 22, 24,  128,  512,   0, 1, 200, 5,   17, 0, 0 },   /* 15 (v9 t_hi: pen 8 | profile 3 << 6) */
 };
 

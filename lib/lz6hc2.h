@@ -33,7 +33,7 @@ void LZ6_freeHC2(LZ6_hc2ctx_t* ctx);                 /* NULL-safe */
  * Returns the compressed size (<= dstCapacity), or 0 if it does not fit in dstCapacity, srcSize is out of
  * range, or memory runs out. dstCapacity >= LZ6_compressBound_hc2(srcSize) always succeeds (barring memory).
  * The workspace grows on demand and is kept for the next call. For a 16 MiB block it is about
- * 38-42 MB at levels 1-7, 70 MB at 8, 78 MB at 9-11, 102 MB at 12, 174 MB at 13 and 182 MB at 14-15
+ * 38-42 MB at levels 1-7, 70 MB at 8, 78 MB at 9-12, 174 MB at 13 and 182 MB at 14-15
  * (less for smaller blocks: at 1 MiB, 19 MB at 13 and 27 MB at 14-15). */
 int LZ6_compress_hc2(LZ6_hc2ctx_t* ctx, const char* src, char* dst, int srcSize, int dstCapacity, int level);
 
