@@ -2784,6 +2784,7 @@ typedef struct {
     int rc;          /* adaptive blocks (LZ6SEQ_BLOCK_RC): 1 = level 14, 2 = level 15 (codes with both prices below and
                       * keeps the smaller), 3 = one of those two: more refinement passes */
     int rcprice;     /* adaptive blocks: 0 = literal prices by window + symbol statistics, 1 = prices from the adaptive model */
+    int rcnopass;    /* level 14 (2.4): its seq coding without refinement passes (the LZMA-style parse runs beside it) */
     int* nomem;      /* not NULL: set to 1 where an allocation failure makes the encoder give up (see LZ6_compress_seq_internal) */
 } seq_opt_t;
 #define SEQ_LIT_OK(o, mode) (((o)->lits >> (mode)) & 1u)
@@ -3305,7 +3306,7 @@ static size_t compress_normal_x(const char* src, size_t srcSize,
         passes = seq_refine_passes[level < 1 ? 1 : level > LZ6HC_MAX_CLEVEL ? LZ6HC_MAX_CLEVEL : level];
         /* level 14: 2 passes; level 15 (rc 3): 4 with the adaptive-model prices, none with the seq prices (2.4: their
          * re-parses never won a block on Silesia or AIT, where that parse wins through its lanes) */
-        if (opt->rc) passes = opt->rc == 1 ? 2 : rcprice ? 4 : 0;
+        if (opt->rc) passes = opt->rc == 1 ? (opt->rcnopass ? 0 : 2) : rcprice ? 4 : 0;
 #ifdef LZ6_TUNING
         if (getenv("LZ6_SEQPRICE_PASSES")) passes = atoi(getenv("LZ6_SEQPRICE_PASSES"));
 #endif
@@ -4174,6 +4175,23 @@ static int block_is_noise(const uint8_t* src, size_t n)
 static size_t compress_seq_core(const char* src, size_t srcSize,
                                 char* dst, size_t dstCap, int level, const seq_opt_t* opt) {
     if (!src || !dst || dstCap < 64) return 0;
+    if (opt->rc == 1 && !opt->rcnopass) {   /* level 14 (2.4): the smaller of two codings of the block */
+        seq_opt_t a = *opt;
+        a.rcnopass = 1;
+        /* its seq coding, without refinement passes (they won 0.006% on Silesia where the LZMA-style parse runs beside
+         * it, for 2.8 times the time) */
+        size_t ra = compress_seq_core(src, srcSize, dst, dstCap, level, &a);
+        char* const tmp = (char*)malloc(dstCap);
+        if (!tmp) return ra;
+        /* and the LZMA-style optimal parse of level 15 with a shorter search (nice 128, 48 cycles), lc 4 pb 0 and the
+         * props picked on that parse: Silesia -3.7%, AIT -1.1% (2.2% below xz -9 on Silesia), compression x1.15 */
+        if (!code_tabs_ready) code_tabs_init();
+        static const rc_props_t pl[1] = { { 4, 0, 0 } };
+        const size_t rcx = rc_opt_best((const uint8_t*)src, srcSize, pl, 1, 128, 48, (uint8_t*)tmp, dstCap, RO_PICK_MAIN);
+        if (rcx && (ra == 0 || rcx < ra)) { memcpy(dst, tmp, rcx); ra = rcx; }
+        free(tmp);
+        return ra;
+    }
     if (opt->rc == 2) {   /* level 15: the smallest of three codings of the block */
         seq_opt_t a = *opt, b = *opt;
         a.rc = b.rc = 3;
@@ -5094,6 +5112,7 @@ static size_t compress_seq_opt(const char* src, size_t srcSize,
     o.lits = litMask & LZ6SEQ_LIT_ALL;
     o.rc = level >= 14 && (o.blocks & LZ6SEQ_BLOCK_RC) ? (level >= 15 ? 2 : 1) : 0;
     o.rcprice = 0;
+    o.rcnopass = 0;
     o.nomem = nomem;
     const seq_opt_t* const opt = &o;
     level = seq_row(level);
