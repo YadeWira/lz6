@@ -156,7 +156,7 @@ The reference decoder also never forms a pointer outside them (its write prefetc
   are not smaller than its length, or when LZ saves no more than `len * rawrel / 256 + nseq * rawseq / 16` bytes.
   A stored sub-block restores the reps of its start, as the decoder will. Adjacent sub-blocks of the same kind are
   merged into one segment, so a block with no stored sub-block has exactly one LZ segment. The level table sets
-  `sblog, rawrel, rawseq` per level; in lz6 2.2.0 and 2.3.0:
+  `sblog, rawrel, rawseq` per level; in lz6 2.2.0 to 2.4.0:
 
   | levels | sblog | rawrel | rawseq | effect |
   |---|---|---|---|---|
