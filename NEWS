@@ -1,3 +1,34 @@
+v2.4.0
+- No format change: every stream of 2.4.0 decodes with 2.3.0 and 2.2.0 and the other way round. Seq -14 and `--hc -11` to `-14` write
+  other bytes than 2.3.0; every other level (seq -15 included) and `--hc1` write the same bytes, and so do the block functions zpaq-std uses
+  (LZ6_compress_HC_window, LZ6_compress_fast_window, LZ6_compress_seq_opt) except LZ6_compress_seq_opt at level 14.
+- Seq -14 is 3.6% smaller on Silesia: next to its own seq coding it now tries level 15's LZMA-style optimal parse (with a shorter
+  search) and keeps the smaller. Silesia 47,789,788 (2.3.0: 49,553,158, -3.56%), AIT 4,842,585 (4,880,425, -0.78%): 2.1% smaller than
+  xz -9 on Silesia, 1.4% above -15. Against a normal block (one that decodes 10 to 50 times faster than an adaptive one) the LZMA-style
+  coding has to save 1/32, so the files that kept normal blocks in 2.3.0 (AIT A and E, x-ray) still do and decode as fast; no file is
+  larger than in 2.3.0, and none is larger at -14 than at -13 (in 2.3.0 a few were, by up to 0.17%). Decoding as fast as 2.3.0 (1.00
+  and 0.99 times on Silesia and AIT). The price is compression: 0.71 MB/s on Silesia (0.84 in 2.3.0) and 0.77 on AIT (1.63), the
+  files whose normal block stays being coded three times. The command line, silesia.tar `-14 -B5`: 22.95% (23.99%), 294 s on one
+  thread (218 s), 42.2 s on 16 (33.4 s).
+- Seq -15 compresses 2.7 times as fast on Silesia (0.39 MB/s; 0.14 in 2.3.0) and 1.45 times on AIT (0.29; 0.20), same bytes. It coded
+  every block three ways with 4 refinement passes each; measured on Silesia and AIT, the passes of the seq-priced coding never changed
+  the result, the LZMA-style parse with lc 3 pb 2 never won, and the adaptive-priced coding won only AIT A, by 0.18%. Now: the seq
+  coding without passes, one LZMA-style parse (lc 4 pb 0 and the props picked on it) and the adaptive-priced coding only when the
+  seq coding came within 1/128 of the LZMA-style one.
+- `--hc -11` to `-14` search deeper and longer matches (nice length 96, 128, 192 and 256; depth 4 at -11, 32 at -13 and -14). Silesia
+  -0.79%, -0.34%, -0.93% and -0.18%, AIT -0.11%, -0.01%, -0.05% and -0.01%; repetitive text gains most (nci -11% at -11, -10% at -13).
+  Sizes, Silesia / AIT (2.3.0 in brackets): -11 66,444,319 / 6,627,699 (66,970,900 / 6,635,088), -12 66,225,688 / 6,619,013
+  (66,450,212 / 6,619,526), -13 64,061,793 / 6,591,129 (64,664,946 / 6,594,430), -14 62,960,410 / 6,541,298 (63,070,943 / 6,541,651).
+  Compression 0.89 / 0.95 times 2.3.0's speed at -11, 0.94 / 0.99 at -12, 0.98 / 1.05 at -13 and 0.98 / 0.93 at -14 (in 0.75 to
+  0.93 of lz5-ex 1.5.6's time on Silesia); decoding 0.99 to 1.03 times.
+- Speeds: lzbench, one core of a Xeon E5-2697A v4 (CPU 44), the machine otherwise idle, two passes in opposite order, 2.3.0 in the
+  same session. No level is larger than in 2.3.0 on either group, and each level is smaller than the one before.
+- The command line counts level 14 at level 15's memory per thread (it limits the threads when they would need more than half the
+  physical memory); the format notes say that level 14, like 15, may now choose lc, lp and pb per block and write 2-byte matches.
+- Looked at and left out: speeding up `--hc -1/-2` on data that does not compress (a sparser grid table: 22% to 30% faster on random
+  data but only 3% to 9% on AIT A and x-ray, and samba 35 bytes larger at -1); lower memory at `--hc -13` to `-15` (the 128 MiB binary
+  tree of a 16 MiB block is the floor); 3-byte matches at `--hc -4` to `-8` (where they lose to `--hc1` on x-ray) are an idea for later.
+
 v2.3.0
 - hc v2 (`--hc`) compresses smaller at levels 1-5, 11 and 12; no format change. Streams of 2.3.0 decode with 2.2.0 and the other way
   round; levels 1-6, 11 and 12 write other bytes than 2.2.0 (level 6 only on some inputs), the other levels the same bytes. Seq levels -2 to
