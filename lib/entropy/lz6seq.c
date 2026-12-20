@@ -2784,7 +2784,8 @@ typedef struct {
     int rc;          /* adaptive blocks (LZ6SEQ_BLOCK_RC): 1 = level 14, 2 = level 15 (codes with both prices below and
                       * keeps the smaller), 3 = one of those two: more refinement passes */
     int rcprice;     /* adaptive blocks: 0 = literal prices by window + symbol statistics, 1 = prices from the adaptive model */
-    int rcnopass;    /* level 14 (2.4): its seq coding without refinement passes (the LZMA-style parse runs beside it) */
+    int rcnopass;    /* level 14 (2.4), inner calls: 1 = its seq coding without refinement passes (the LZMA-style parse runs
+                      * beside it), 2 = with them, as in 2.3 */
     int* nomem;      /* not NULL: set to 1 where an allocation failure makes the encoder give up (see LZ6_compress_seq_internal) */
 } seq_opt_t;
 #define SEQ_LIT_OK(o, mode) (((o)->lits >> (mode)) & 1u)
@@ -3306,7 +3307,7 @@ static size_t compress_normal_x(const char* src, size_t srcSize,
         passes = seq_refine_passes[level < 1 ? 1 : level > LZ6HC_MAX_CLEVEL ? LZ6HC_MAX_CLEVEL : level];
         /* level 14: 2 passes; level 15 (rc 3): 4 with the adaptive-model prices, none with the seq prices (2.4: their
          * re-parses never won a block on Silesia or AIT, where that parse wins through its lanes) */
-        if (opt->rc) passes = opt->rc == 1 ? (opt->rcnopass ? 0 : 2) : rcprice ? 4 : 0;
+        if (opt->rc) passes = opt->rc == 1 ? (opt->rcnopass == 1 ? 0 : 2) : rcprice ? 4 : 0;
 #ifdef LZ6_TUNING
         if (getenv("LZ6_SEQPRICE_PASSES")) passes = atoi(getenv("LZ6_SEQPRICE_PASSES"));
 #endif
@@ -4188,7 +4189,17 @@ static size_t compress_seq_core(const char* src, size_t srcSize,
         if (!code_tabs_ready) code_tabs_init();
         static const rc_props_t pl[1] = { { 4, 0, 0 } };
         const size_t rcx = rc_opt_best((const uint8_t*)src, srcSize, pl, 1, 128, 48, (uint8_t*)tmp, dstCap, RO_PICK_MAIN);
-        if (rcx && (ra == 0 || rcx < ra)) { memcpy(dst, tmp, rcx); ra = rcx; }
+        /* Against a normal block (no bit 6: it decodes 10 to 50 times faster than an adaptive one), the LZMA-style coding
+         * must save 1/32: below that it won AIT A, E and x-ray by 0 to 1.9% and decoded them at 35 MB/s instead of 600 to 2,000.
+         * When the normal block stays, it is coded again with the 2 passes of 2.3, so that no file is larger than in 2.3. */
+        const int normal = ra && !(((const uint8_t*)dst)[0] & 0x40);
+        if (rcx && (ra == 0 || (normal ? (unsigned long long)rcx * 264 <= (unsigned long long)ra * 256 : rcx < ra))) {
+            memcpy(dst, tmp, rcx); ra = rcx;
+        } else if (normal) {
+            a.rcnopass = 2;
+            const size_t r2 = compress_seq_core(src, srcSize, tmp, dstCap, level, &a);
+            if (r2 && r2 < ra) { memcpy(dst, tmp, r2); ra = r2; }
+        }
         free(tmp);
         return ra;
     }
