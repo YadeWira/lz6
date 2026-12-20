@@ -86,6 +86,25 @@ typedef struct {
 
 /* ---------- match finder: binary tree over 4-byte hashes, exact 2-byte heads, verified 3-byte heads ---------- */
 static inline uint32_t ro_rd32(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return v; }
+/* the length of the common prefix of a and b from len on, at most lim (8 bytes at a time) */
+static inline unsigned ro_extend(const uint8_t* a, const uint8_t* b, unsigned len, unsigned lim)
+{
+    while (len + 8 <= lim) {
+        uint64_t x, y;
+        memcpy(&x, a + len, 8); memcpy(&y, b + len, 8);
+        const uint64_t v = x ^ y;
+        if (v) {
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+            return len + ((unsigned)__builtin_ctzll(v) >> 3);
+#endif
+            while (a[len] == b[len]) len++;
+            return len;
+        }
+        len += 8;
+    }
+    while (len < lim && a[len] == b[len]) len++;
+    return len;
+}
 static inline uint32_t ro_hash3(const uint8_t* p) { return (((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16)) * 2654435761u) >> (32 - RO_H3_LOG); }
 static inline uint32_t ro_hash4(const uint8_t* p, unsigned lg) { return (((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24)) * 2654435761u) >> (32 - lg); }
 
@@ -104,7 +123,7 @@ static unsigned ro_bt(ro_t* r, unsigned lenLimit, uint32_t curMatch, uint32_t* d
         const uint8_t* const pb = cur - delta;
         unsigned len = len0 < len1 ? len0 : len1;
         if (pb[len] == cur[len]) {
-            while (++len != lenLimit && pb[len] == cur[len]) { }
+            len = ro_extend(pb, cur, len + 1, lenLimit);
             if (d && maxLen < len) { maxLen = len; d[cnt++] = len; d[cnt++] = delta - 1; }
             if (len == lenLimit) { *ptr1 = pair[0]; *ptr0 = pair[1]; return cnt; }
         }
@@ -134,7 +153,7 @@ static unsigned ro_find(ro_t* r, uint32_t* d, int collect)
         if (d2 < r->cyc) {
             const uint8_t* const pb = cur - d2;
             unsigned len = 2;
-            while (len < lenLimit && pb[len] == cur[len]) len++;
+            len = ro_extend(pb, cur, len, lenLimit);
             maxLen = len; d[0] = len; d[1] = d2 - 1; cnt = 2;
         } else d2 = 0;
     }
@@ -144,7 +163,7 @@ static unsigned ro_find(ro_t* r, uint32_t* d, int collect)
             const uint8_t* const pb = cur - d3;
             if (pb[0] == cur[0] && pb[1] == cur[1] && pb[2] == cur[2]) {
                 unsigned len = 3;
-                while (len < lenLimit && pb[len] == cur[len]) len++;
+                len = ro_extend(pb, cur, len, lenLimit);
                 if (len > maxLen) { maxLen = len; d[cnt] = len; d[cnt + 1] = d3 - 1; cnt += 2; }
             }
         }
@@ -257,7 +276,7 @@ static unsigned ro_readmd(ro_t* r, unsigned* np)
         const unsigned lim = av < RC_LEN_MAX ? (unsigned)av : RC_LEN_MAX;
         const uint8_t* const p = r->src + at;
         const uint8_t* const q = p - r->matches[c - 1] - 1;
-        while (len < lim && p[len] == q[len]) len++;
+        len = ro_extend(p, q, len, lim);
     }
     return len;
 }
@@ -319,7 +338,7 @@ static unsigned ro_optimum(ro_t* r, size_t position, uint32_t* backRes)
         const uint8_t* const d2 = data - r->reps[i] - 1;
         if (data[0] != d2[0] || data[1] != d2[1]) { repLens[i] = 0; continue; }
         unsigned len = 2;
-        while (len < numAvail && data[len] == d2[len]) len++;
+        len = ro_extend(data, d2, len, numAvail);
         repLens[i] = len;
         if (len > repLens[repMax]) repMax = i;
     }
@@ -435,7 +454,7 @@ static unsigned ro_optimum(ro_t* r, size_t position, uint32_t* backRes)
             const uint8_t* const d1 = data + 1;
             const uint8_t* const d2 = d1 - reps[0] - 1;
             unsigned lenTest2 = 0;
-            while (lenTest2 < t && d1[lenTest2] == d2[lenTest2]) lenTest2++;
+            lenTest2 = ro_extend(d1, d2, lenTest2, t);
             if (lenTest2 >= 2) {
                 const unsigned st2 = RO_LIT_NEXT(st), psn = (unsigned)(pos + 1) & r->pbm;
                 const uint32_t nrm = curAnd1Price + ro_pr(r, r->m.isMatch[st2][psn], 1) + ro_pr(r, r->m.isRep[st2], 1);
@@ -451,7 +470,7 @@ static unsigned ro_optimum(ro_t* r, size_t position, uint32_t* backRes)
             const uint8_t* const d2 = data - reps[ri] - 1;
             if (data[0] != d2[0] || data[1] != d2[1]) continue;
             unsigned lenTest = 2;
-            while (lenTest < numAvail && data[lenTest] == d2[lenTest]) lenTest++;
+            lenTest = ro_extend(data, d2, lenTest, numAvail);
             while (lenEnd < cur + lenTest) opt[++lenEnd].price = RO_INF;
             const unsigned lenTestTemp = lenTest;
             const uint32_t price = repMatchPrice + ro_purerep(r, ri, st, ps);
@@ -465,7 +484,7 @@ static unsigned ro_optimum(ro_t* r, size_t position, uint32_t* backRes)
             {   /* rep + literal + rep0 */
                 unsigned lenTest2 = lenTest + 1;
                 const unsigned limit = lenTest2 + nice < numAvailFull ? lenTest2 + nice : numAvailFull;
-                while (lenTest2 < limit && data[lenTest2] == d2[lenTest2]) lenTest2++;
+                lenTest2 = ro_extend(data, d2, lenTest2, limit);
                 lenTest2 -= lenTest + 1;
                 if (lenTest2 >= 2) {
                     unsigned st2 = RO_REP_NEXT(st), psn = (unsigned)(pos + lenTest) & r->pbm;
@@ -505,7 +524,7 @@ static unsigned ro_optimum(ro_t* r, size_t position, uint32_t* backRes)
                     const uint8_t* const d2 = data - curBack - 1;
                     unsigned lenTest2 = lenTest + 1;
                     const unsigned limit = lenTest2 + nice < numAvailFull ? lenTest2 + nice : numAvailFull;
-                    while (lenTest2 < limit && data[lenTest2] == d2[lenTest2]) lenTest2++;
+                    lenTest2 = ro_extend(data, d2, lenTest2, limit);
                     lenTest2 -= lenTest + 1;
                     if (lenTest2 >= 2) {
                         unsigned st2 = RO_MATCH_NEXT(st), psn = (unsigned)(pos + lenTest) & r->pbm;

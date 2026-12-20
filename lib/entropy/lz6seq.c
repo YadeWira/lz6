@@ -2784,8 +2784,7 @@ typedef struct {
     int rc;          /* adaptive blocks (LZ6SEQ_BLOCK_RC): 1 = level 14, 2 = level 15 (codes with both prices below and
                       * keeps the smaller), 3 = one of those two: more refinement passes */
     int rcprice;     /* adaptive blocks: 0 = literal prices by window + symbol statistics, 1 = prices from the adaptive model */
-    int rcnopass;    /* level 14 (2.4), inner calls: 1 = its seq coding without refinement passes (the LZMA-style parse runs
-                      * beside it), 2 = with them, as in 2.3 */
+    int rcnopass;    /* level 14, inner call: its seq coding without refinement passes (the LZMA-style parse runs beside it) */
     int* nomem;      /* not NULL: set to 1 where an allocation failure makes the encoder give up (see LZ6_compress_seq_internal) */
 } seq_opt_t;
 #define SEQ_LIT_OK(o, mode) (((o)->lits >> (mode)) & 1u)
@@ -3307,7 +3306,7 @@ static size_t compress_normal_x(const char* src, size_t srcSize,
         passes = seq_refine_passes[level < 1 ? 1 : level > LZ6HC_MAX_CLEVEL ? LZ6HC_MAX_CLEVEL : level];
         /* level 14: 2 passes; level 15 (rc 3): 4 with the adaptive-model prices, none with the seq prices (2.4: their
          * re-parses never won a block on Silesia or AIT, where that parse wins through its lanes) */
-        if (opt->rc) passes = opt->rc == 1 ? (opt->rcnopass == 1 ? 0 : 2) : rcprice ? 4 : 0;
+        if (opt->rc) passes = opt->rc == 1 ? (opt->rcnopass ? 0 : 2) : rcprice ? 4 : 0;
 #ifdef LZ6_TUNING
         if (getenv("LZ6_SEQPRICE_PASSES")) passes = atoi(getenv("LZ6_SEQPRICE_PASSES"));
 #endif
@@ -3899,6 +3898,26 @@ static void plane_undelta(uint8_t* p, size_t n) {
  * *decisive_out (optional) is set to 1 when the lane skew is so extreme the
  * plane block is guaranteed to beat the normal block — caller may skip the
  * full normal encode to save time. */
+/* Levels 14 and 15 (2.5): does the block need the seq coding next to the LZMA-style parse, whose size is rcx? The seq
+ * coding only wins, or is only needed, on two kinds of data: samples and images, whose byte lanes have very different
+ * statistics (it codes them as planes: Silesia mr and x-ray, AIT E, F and G; a spread of 789 to 1,611 in
+ * lane_entropy256 units, under 570 everywhere else), and data the LZMA-style parse leaves above 45% (AIT A, E, F,
+ * x-ray), which may keep a normal block at level 14. Elsewhere the LZMA-style parse won every file of Silesia and AIT
+ * (by 0.9% to 6.6% at level 14). */
+static void lane_entropy256(const uint8_t* src, size_t n, int stride, unsigned ent[4]);
+static int rc_needs_seq(const uint8_t* src, size_t n, size_t rcx)
+{
+    if (!rcx || (unsigned long long)rcx * 100 > (unsigned long long)n * 45) return 1;
+    for (int st = 2; st <= 4; st += 2) {
+        if (n % (size_t)st) continue;
+        unsigned e[4] = {0, 0, 0, 0}, lo = 0xFFFFFFFFu, hi = 0;
+        lane_entropy256(src, n, st, e);
+        for (int l = 0; l < st; l++) { if (e[l] < lo) lo = e[l]; if (e[l] > hi) hi = e[l]; }
+        if (hi - lo >= 700) return 1;
+    }
+    return 0;
+}
+
 static size_t plane_encode(const uint8_t* src, size_t srcSize,
                            uint8_t* dst, size_t dstCap, int level, const seq_opt_t* opt,
                            int* decisive_out, int force_stride, int* stride_out) {
@@ -4176,29 +4195,29 @@ static int block_is_noise(const uint8_t* src, size_t n)
 static size_t compress_seq_core(const char* src, size_t srcSize,
                                 char* dst, size_t dstCap, int level, const seq_opt_t* opt) {
     if (!src || !dst || dstCap < 64) return 0;
-    if (opt->rc == 1 && !opt->rcnopass) {   /* level 14 (2.4): the smaller of two codings of the block */
-        seq_opt_t a = *opt;
-        a.rcnopass = 1;
-        /* its seq coding, without refinement passes (they won 0.006% on Silesia where the LZMA-style parse runs beside
-         * it, for 2.8 times the time) */
-        size_t ra = compress_seq_core(src, srcSize, dst, dstCap, level, &a);
+    if (opt->rc == 1 && !opt->rcnopass) {   /* level 14: the smaller of two codings of the block */
         char* const tmp = (char*)malloc(dstCap);
-        if (!tmp) return ra;
-        /* and the LZMA-style optimal parse of level 15 with a shorter search (nice 128, 48 cycles), lc 4 pb 0 and the
-         * props picked on that parse: Silesia -3.7%, AIT -1.1% (2.2% below xz -9 on Silesia), compression x1.15 */
+        if (!tmp) { seq_opt_t a = *opt; a.rcnopass = 1; return compress_seq_core(src, srcSize, dst, dstCap, level, &a); }
+        /* the LZMA-style optimal parse of level 15 with a shorter search (nice 128, 48 cycles), lc 4 pb 0 and the props
+         * picked on that parse (2.4: Silesia -3.7%, AIT -1.1%; 2.2% below xz -9 on Silesia) */
         if (!code_tabs_ready) code_tabs_init();
         static const rc_props_t pl[1] = { { 4, 0, 0 } };
         const size_t rcx = rc_opt_best((const uint8_t*)src, srcSize, pl, 1, 128, 48, (uint8_t*)tmp, dstCap, RO_PICK_MAIN);
+        /* skipped where the LZMA-style parse wins anyway (rc_needs_seq): a third of the time on Silesia */
+        const int need = rc_needs_seq((const uint8_t*)src, srcSize, rcx);
+        if (!need) { memcpy(dst, tmp, rcx); free(tmp); return rcx; }
+        /* its seq coding, without refinement passes (they won 0.006% on Silesia next to the LZMA-style parse, for 2.8
+         * times the time) */
+        seq_opt_t a = *opt;
+        a.rcnopass = 1;
+        size_t ra = compress_seq_core(src, srcSize, dst, dstCap, level, &a);
         /* Against a normal block (no bit 6: it decodes 10 to 50 times faster than an adaptive one), the LZMA-style coding
-         * must save 1/32: below that it won AIT A, E and x-ray by 0 to 1.9% and decoded them at 35 MB/s instead of 600 to 2,000.
-         * When the normal block stays, it is coded again with the 2 passes of 2.3, so that no file is larger than in 2.3. */
+         * must save 1/32: below that it won AIT A, E and x-ray by 0 to 1.9% and decoded them at 35 MB/s instead of 600 to
+         * 2,000. (2.4 coded a normal block that stayed once more, with 2 passes: x-ray 18 KB and AIT E 2 KB smaller, for
+         * 8% of the time on Silesia and 21% on AIT; dropped in 2.5.) */
         const int normal = ra && !(((const uint8_t*)dst)[0] & 0x40);
         if (rcx && (ra == 0 || (normal ? (unsigned long long)rcx * 264 <= (unsigned long long)ra * 256 : rcx < ra))) {
             memcpy(dst, tmp, rcx); ra = rcx;
-        } else if (normal) {
-            a.rcnopass = 2;
-            const size_t r2 = compress_seq_core(src, srcSize, tmp, dstCap, level, &a);
-            if (r2 && r2 < ra) { memcpy(dst, tmp, r2); ra = r2; }
         }
         free(tmp);
         return ra;
@@ -4208,16 +4227,18 @@ static size_t compress_seq_core(const char* src, size_t srcSize,
         a.rc = b.rc = 3;
         a.rcprice = 0;
         b.rcprice = 1;
-        /* the seq parse priced with seq prices (it wins on images and records through its lanes) */
-        size_t ra = compress_seq_core(src, srcSize, dst, dstCap, level, &a);
         char* const tmp = (char*)malloc(dstCap);
-        if (!tmp) return ra;
+        if (!tmp) return compress_seq_core(src, srcSize, dst, dstCap, level, &a);
         /* the LZMA-style optimal parse, coded as it is parsed (lz6rcopt.h), with lc 4 pb 0 and with the props picked on that
          * parse (RO_PICK_MAIN): Silesia -4.9%, AIT -1.2% under level 14 (with the lanes below). 2.4: a third parse with lc 3
          * pb 2 never won a block on Silesia or AIT (-24% time) */
         if (!code_tabs_ready) code_tabs_init();
         static const rc_props_t pl[1] = { { 4, 0, 0 } };
         const size_t rcx = rc_opt_best((const uint8_t*)src, srcSize, pl, 1, 273, 152, (uint8_t*)tmp, dstCap, RO_PICK_MAIN);
+        /* the seq parse priced with seq prices (it wins on images and records through its lanes), where it may win
+         * (rc_needs_seq; 2.5) */
+        if (!rc_needs_seq((const uint8_t*)src, srcSize, rcx)) { memcpy(dst, tmp, rcx); free(tmp); return rcx; }
+        size_t ra = compress_seq_core(src, srcSize, dst, dstCap, level, &a);
         /* the seq parse priced with the adaptive model: only when the first one came within 1/128 of the LZMA-style one
          * (2.4: it never won elsewhere on Silesia or AIT; -15 takes 0.38 of the time on Silesia, 0.75 on AIT, same sizes) */
         const int runb = rcx == 0 || ra == 0 || (unsigned long long)ra * 128 <= (unsigned long long)rcx * 129;
