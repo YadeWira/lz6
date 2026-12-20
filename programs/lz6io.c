@@ -543,7 +543,9 @@ static unsigned long long LZ6IO_hc2ContextMemory(int level, size_t blockSize)
  * at levels -2..6, 264 MiB at 7-11 and 14, 288 MiB at 12-13 and 316 MiB at 15; for 256 MiB blocks 1.3-1.9 GiB at -2..13,
  * 2.2 GiB at 14 and 2.5 GiB at 15. The table holds those peaks plus 20% and 2 MiB, in MiB, by level and block size id
  * (-B1 .. -B7); levels 7-11 and 12-13 take the largest of their group (they share their tables, and the parse arrays grow
- * by doubling, so the peak moves with the data). A 32-bit build needs the same or less. */
+ * by doubling, so the peak moves with the data). A 32-bit build needs the same or less. Since 2.4 level 14 runs level 15's
+ * LZMA-style parse too and takes level 15's row (peak RSS of the command line, -T1: 117 MiB at -B4 for both, 613 and
+ * 654 MiB on silesia.tar at -B7). */
 static unsigned long long LZ6IO_seqContextMemory(int level, size_t blockSize)
 {
     static const unsigned short mb[17][7] = {   /* rows: levels -2, -1, 1 .. 15; columns: 64 KB, 256 KB, 1, 4, 16, 64, 256 MB */
@@ -562,7 +564,7 @@ static unsigned long long LZ6IO_seqContextMemory(int level, size_t blockSize)
         {   41,   44,   58,  110,  319,  847, 1962 },   /*  11 */
         {   41,   45,   59,  117,  347,  962, 1884 },   /*  12 */
         {   41,   45,   59,  117,  347,  962, 1884 },   /*  13 */
-        {   41,   44,   57,  110,  319,  847, 2652 },   /*  14 */
+        {   80,   83,   97,  154,  381,  982, 3078 },   /*  14: as 15 since 2.4 (it runs level 15's LZMA-style parse) */
         {   80,   83,   97,  154,  381,  982, 3078 },   /*  15 */
     };
     int id = 1;
