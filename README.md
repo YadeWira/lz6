@@ -7,7 +7,7 @@
 | CI | [![CI][ciBadge]][ciLink] |
 | Latest release | [![Release][relBadge]][relLink] |
 
-Current release: **v2.4.0** ([downloads](https://github.com/YadeWira/lz6/releases): static Linux x86-64, win64 and win32 binaries). What changed: [NEWS](NEWS).
+Current release: **v2.5.0** ([downloads](https://github.com/YadeWira/lz6/releases): static Linux x86-64, win64 and win32 binaries). What changed: [NEWS](NEWS).
 
 ## Usage
 
@@ -41,8 +41,8 @@ One thread, memory to memory, per file, on one pinned core of a Xeon E5-2697A v4
 
 | codec | Silesia | enc MB/s | dec MB/s | AIT | dec MB/s |
 |---|---:|---:|---:|---:|---:|
-| **lz6 -15** | **22.23%** | **0.39** | **113** | **43.30%** | **79** |
-| **lz6 -14** | **22.55%** | **0.71** | **120** | **43.48%** | **97** |
+| **lz6 -15** | **22.23%** | **0.52** | **110** | **43.30%** | **79** |
+| **lz6 -14** | **22.56%** | **1.1** | **116** | **43.50%** | **94** |
 | **lz6 -13** | **23.86%** | **1.1** | **1,032** | **44.80%** | **1,092** |
 | **lz6 -1** | **27.70%** | **53** | **963** | **46.16%** | **1,087** |
 | **lz6 --hc -15** | **29.48%** | **2.7** | **2,158** | **58.68%** | **2,350** |
@@ -54,7 +54,7 @@ One thread, memory to memory, per file, on one pinned core of a Xeon E5-2697A v4
 | RAR -m5 | 25.07% | | 159 (process) | 48.62% | 71 (process) |
 | zpaq -m5 / zpaqfranz -m5 | 18.45% | | 0.35 | 40.79% | 0.36 |
 
-- **`-14` and `-15`** are smaller than every LZMA-family codec in the table, and decode about as fast as xz on Silesia and faster on AIT. The cost is compression: 0.39-0.71 MB/s, against 2.6 MB/s for xz -9.
+- **`-14` and `-15`** are smaller than every LZMA-family codec in the table, and decode about as fast as xz on Silesia and faster on AIT. The cost is compression: 0.5-1.1 MB/s, against 2.6 MB/s for xz -9.
 - **`-13`** decodes 8-12x faster than the LZMA family on Silesia (19-27x on AIT). It is 3.6% larger than xz -9 on Silesia and smaller than xz on AIT.
 - **`-1`** is the same size as `xz -1` (27.70%), with 3x the compression speed and 10x the decoding speed.
 - **`--hc`** gives up ratio to decode at 2-3 GB/s, twice the speed of the seq levels.
@@ -70,7 +70,7 @@ silesia.tar (212 MB), command line, one thread against 16:
 
 | level | size | 1 thread | 16 threads | decode, 1 -> 16 threads |
 |---|---:|---:|---:|---:|
-| `-14 -B5` | 22.95% | 294.1 s | 42.2 s | 99 -> 535 MB/s |
+| `-14 -B5` | 22.95% | 185.0 s | 26.6 s | 105 -> 559 MB/s |
 | `-13 -B5` | 24.61% | 160.5 s | 28.3 s | 662 -> 1,376 MB/s |
 | `-1 -B5` | 28.60% | 4.54 s | 1.05 s | 638 -> 1,367 MB/s |
 | `--hc -9 -B5` | 33.68% | 6.61 s | 1.31 s | 1,044 -> 1,606 MB/s |

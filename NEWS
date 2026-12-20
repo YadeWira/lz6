@@ -1,3 +1,21 @@
+v2.5.0
+- Faster compression at seq -14 and -15; no format change (2.5.0, 2.4.0, 2.3.0 and 2.2.0 read each other's files). -15 writes the same
+  bytes as 2.4.0; -14 writes the same bytes except on data that keeps a normal block (see below); every other mode the same bytes.
+- Speeds in lzbench (one core of a Xeon E5-2697A v4, CPU 44, the machine otherwise idle, two passes in opposite order, 2.4.0 in the same
+  session): -14 compresses at 1.12 MB/s on Silesia (0.69 in 2.4.0) and 1.22 on AIT (0.78), -15 at 0.52 (0.40) and 0.31 (0.29); decoding
+  unchanged. The command line, silesia.tar `-14 -B5`: 185 s on one thread (285 s), 26.6 s on 16 (41.5 s).
+- Levels 14 and 15 run the LZMA-style parse first and their seq coding only where it may win or is needed: on data whose byte lanes
+  differ strongly (samples and images, which it codes as planes: Silesia mr and x-ray, AIT E, F and G) and on data the LZMA-style parse
+  leaves above 45% (AIT A, E, F, x-ray), where level 14 may keep a normal block. On the other files of Silesia and AIT the LZMA-style parse
+  won every time.
+- Level 14 no longer codes a normal block that stays a second time with 2 refinement passes (added in 2.4.0): Silesia 47,810,772
+  (+0.04% against 2.4.0, 47,789,788), AIT 4,844,395 (+0.04%; 4,842,585). x-ray is 18 KB larger and decodes at 473 MB/s instead of 545 (a
+  normal block either way), AIT E 2 KB.
+- The match finder and the optimal parse of the adaptive blocks compare 8 bytes at a time: the same matches and bytes in about 10% less time.
+- Looked at and left out: a shorter search for the LZMA-style parse (at -14 it costs ratio, at -15 it barely saves time: the tree depth
+  is not where the time goes); coding the recorded parse again with the picked lc/lp/pb instead of parsing again (+0.5% on Silesia);
+  picking lc/lp/pb on a 1-4 MiB sample (mozilla +3.5%); prefetching in the binary tree (no clear gain).
+
 v2.4.0
 - No format change: every stream of 2.4.0 decodes with 2.3.0 and 2.2.0 and the other way round. Seq -14 and `--hc -11` to `-14` write
   other bytes than 2.3.0; every other level (seq -15 included) and `--hc1` write the same bytes, and so do the block functions zpaq-std uses
