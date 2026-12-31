@@ -85,7 +85,7 @@ More rows and thread counts: wiki [Benchmarks](https://github.com/YadeWira/lz6/w
 
 ## Build
 
-Linux/macOS (gcc or clang, C99):
+Linux (gcc or clang, C99). The same commands should work on macOS, where support is only theoretical:
 
 ```
 make -C programs lz6
@@ -122,7 +122,7 @@ lz6 started as a fork of LZ5 v1.5 and grew into a family of codecs that share on
 - **Not promised:** the exact bytes an encoder writes. Levels are retuned between versions, and 32-bit and 64-bit builds differ for some inputs. Within one build the output does not depend on the thread count.
 - The shared library is `liblz6.so.2`. Its API is what `lz6.h`, `lz6hc.h`, `lz6frame.h`, `lz6seq.h` and `lz6hc2.h` declare, except the block of `lz6hc.h` marked internal.
 
-Testing: a safety gate (`bakeoff/seqgate.sh`), libFuzzer harnesses, sanitizers, command-line and install tests, and Windows 7/10 VMs. CI runs on Linux x86-64/arm64 and macOS, and under ASAN/UBSan. What is covered and the known limits: wiki [Development](https://github.com/YadeWira/lz6/wiki/Development).
+Testing: a safety gate (`bakeoff/seqgate.sh`), libFuzzer harnesses, sanitizers, command-line and install tests, and Windows 7/10 VMs. CI runs on Linux x86-64/arm64 and under ASAN/UBSan. macOS support is theoretical: beyond a CI job, which releases do not wait for, nobody tests it. What is covered and the known limits: wiki [Development](https://github.com/YadeWira/lz6/wiki/Development).
 
 ## Documentation
 
@@ -149,7 +149,7 @@ The tree carries three licenses, by origin:
 
 | Part | License |
 |---|---|
-| lz6's own code: `lib/entropy/` (the seq engine), `programs/lz6mt.h`, `bakeoff/`, `.github/`, the format documents | [MIT](LICENSE), Copyright (c) 2026 Yade Bravo |
+| lz6's own code: `lib/entropy/` (the seq engine), `lib/hc2/` and `lib/lz6hc2.h` (hc v2), `programs/lz6mt.h`, `bakeoff/`, `.github/`, the format documents | [MIT](LICENSE), Copyright (c) 2026 Yade Bravo |
 | `lib/` derived from LZ4/LZ5: `lz6.c`, `lz6hc.c`, `lz6frame.c`, `xxhash.c` | BSD 2-Clause, Copyright (c) Yann Collet ([lib/LICENSE](lib/LICENSE)) |
 | `programs/` derived from the LZ4/LZ5 command line: `lz6cli.c`, `lz6io.c`, `bench.c`, `datagen*` | GPL v2 or later ([programs/COPYING](programs/COPYING)) |
 
